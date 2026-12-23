@@ -87,6 +87,16 @@ CONVERSATIONS_DB_PATH: Path = _resolve_dir("CONVERSATIONS_DB_PATH", "data/conver
 AGENT_MAX_ITERATIONS: int = int(os.getenv("AGENT_MAX_ITERATIONS", "10"))
 AGENT_MAX_RETRIES: int = int(os.getenv("AGENT_MAX_RETRIES", "1"))
 AGENT_MIN_RELEVANCE_SCORE: float = float(os.getenv("AGENT_MIN_RELEVANCE_SCORE", "0.20"))
+AGENT_USE_LLM_CLASSIFIER: bool = os.getenv("AGENT_USE_LLM_CLASSIFIER", "false").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+}
+AGENT_USE_LLM_GROUNDEDNESS: bool = os.getenv("AGENT_USE_LLM_GROUNDEDNESS", "false").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+}
 
 # ---------------------------------------------------------------------------
 # Embedding & Local OCR Settings (Multilingual Urdu + English)
@@ -106,9 +116,14 @@ ENABLE_LOCAL_OCR: bool = os.getenv("ENABLE_LOCAL_OCR", "true").strip().lower() i
 }
 OCR_DPI: int = int(os.getenv("OCR_DPI", "150"))
 OCR_MAX_NEW_PAGES: int = int(os.getenv("OCR_MAX_NEW_PAGES", "15"))  # 0=cache-only, <0=unlimited
-OCR_CACHE_FLUSH_EVERY: int = max(1, int(os.getenv("OCR_CACHE_FLUSH_EVERY", "2")))
+OCR_CACHE_FLUSH_EVERY: int = max(1, int(os.getenv("OCR_CACHE_FLUSH_EVERY", "1")))
 OCR_MAX_IMAGE_SIDE: int = max(400, int(os.getenv("OCR_MAX_IMAGE_SIDE", "1100")))
 OCR_PAUSE_SECONDS: float = max(0.0, float(os.getenv("OCR_PAUSE_SECONDS", "0.0")))
+OCR_RETRY_FAILED_PAGES: bool = os.getenv("OCR_RETRY_FAILED_PAGES", "true").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+}
 
 # ---------------------------------------------------------------------------
 # Laptop CPU-Only Resource Limits (Thread & Batch Controls)

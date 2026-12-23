@@ -90,17 +90,37 @@ def _cache_file_path(file_hash: str, cache_dir: Path | None = None) -> Path:
     return root / f"{file_hash}.json"
 
 
-def load_ocr_cache(file_hash: str, cache_dir: Path | None = None) -> dict[int, str]:
-    """Load cached OCR page texts `{page_number: text}` for `file_hash`."""
+def load_ocr_cache_details(
+    file_hash: str,
+    cache_dir: Path | None = None,
+) -> tuple[dict[int, str], dict[int, str]]:
+    """Load `(pages, failed_pages)` dicts from `data/ocr_cache/<file_hash>.json`."""
     path = _cache_file_path(file_hash, cache_dir)
     if not path.exists():
-        return {}
+        return {}, {}
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-        pages = raw.get("pages", {}) if isinstance(raw, dict) else {}
-        return {int(k): str(v) for k, v in pages.items() if str(v).strip()}
+        if not isinstance(raw, dict):
+            return {}, {}
+        pages = {
+            int(k): str(v)
+            for k, v in (raw.get("pages") or {}).items()
+            if str(v).strip()
+        }
+        failed = {
+            int(k): str(v)
+            for k, v in (raw.get("failed_pages") or {}).items()
+            if str(v).strip()
+        }
+        return pages, failed
     except Exception:
-        return {}
+        return {}, {}
+
+
+def load_ocr_cache(file_hash: str, cache_dir: Path | None = None) -> dict[int, str]:
+    """Load cached OCR page texts `{page_number: text}` for `file_hash`."""
+    pages, _ = load_ocr_cache_details(file_hash, cache_dir)
+    return pages
 
 
 def save_ocr_cache(
@@ -108,13 +128,15 @@ def save_ocr_cache(
     pages: dict[int, str],
     engine: str = "easyocr",
     cache_dir: Path | None = None,
+    failed_pages: dict[int, str] | None = None,
 ) -> None:
-    """Persist OCR page texts to `data/ocr_cache/<file_hash>.json`."""
+    """Persist OCR page texts and failed-page diagnostics to `data/ocr_cache/<file_hash>.json`."""
     path = _cache_file_path(file_hash, cache_dir)
     payload = {
         "file_hash": file_hash,
         "engine": engine,
         "pages": {str(k): v for k, v in sorted(pages.items())},
+        "failed_pages": {str(k): v for k, v in sorted((failed_pages or {}).items())},
     }
     path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
 
@@ -131,20 +153,32 @@ def _ocr_image_tesseract(png_bytes: bytes) -> str:
     return pytesseract.image_to_string(image, lang=lang)
 
 
-def _ocr_image_easyocr(png_bytes: bytes) -> str:
+def _ocr_image_easyocr(png_bytes: bytes, enhance: bool = False) -> str:
     import io
 
     import numpy as np
-    from PIL import Image
+    from PIL import Image, ImageEnhance, ImageOps
 
-    image = Image.open(io.BytesIO(png_bytes)).convert("RGB")
+    image = Image.open(io.BytesIO(png_bytes))
+    if enhance:
+        image = ImageOps.autocontrast(image.convert("L"))
+        image = ImageEnhance.Sharpness(image).enhance(1.5).convert("RGB")
+    else:
+        image = image.convert("RGB")
+
     max_side = config.OCR_MAX_IMAGE_SIDE
     if max(image.size) > max_side:
         image.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
     arr = np.array(image)
     reader = _get_easyocr_reader()
-    results = reader.readtext(arr, detail=0, paragraph=True, batch_size=1)
-    return "\n".join(str(line).strip() for line in results if str(line).strip())
+    results = reader.readtext(
+        arr,
+        detail=0,
+        paragraph=not enhance,
+        batch_size=1,
+    )
+    sep = " " if enhance else "\n"
+    return sep.join(str(line).strip() for line in results if str(line).strip())
 
 
 def ocr_pdf_pages(
@@ -155,21 +189,24 @@ def ocr_pdf_pages(
     cache_dir: Path | None = None,
     max_pages: int | None = None,
     progress_callback: Any | None = None,
+    retry_failed: bool = False,
 ) -> tuple[dict[int, OCRPageResult], str]:
-    """Run cached local OCR on requested 1-based `page_numbers` of `pdf_path`."""
-    cached = load_ocr_cache(file_hash, cache_dir)
+    """Run sequential cached local OCR on requested 1-based `page_numbers` of `pdf_path`."""
+    cached_pages, cached_failed = load_ocr_cache_details(file_hash, cache_dir)
     results: dict[int, OCRPageResult] = {}
 
     missing_pages: list[int] = []
     for pg in page_numbers:
-        if pg in cached:
-            cleaned = normalize_urdu_text(cached[pg])
+        if pg in cached_pages:
+            cleaned = normalize_urdu_text(cached_pages[pg])
             results[pg] = OCRPageResult(
                 page_number=pg,
                 text=cleaned,
                 engine="ocr_cache",
                 quality=assess_text_quality(cleaned),
             )
+        elif pg in cached_failed and not retry_failed:
+            continue
         else:
             missing_pages.append(pg)
 
@@ -196,7 +233,8 @@ def ocr_pdf_pages(
 
     render_dpi = dpi or config.OCR_DPI
     doc = fitz.open(str(pdf_path))
-    updated_cache = dict(cached)
+    updated_cache = dict(cached_pages)
+    updated_failed = dict(cached_failed)
 
     try:
         total = len(missing_pages)
@@ -206,28 +244,65 @@ def ocr_pdf_pages(
             page = doc[pg_num - 1]
             # Skip truly blank pages (no images or vector drawings) so empty pages don't trigger heavy OCR.
             if not page.get_images(full=True) and not page.get_drawings():
+                updated_failed[pg_num] = "Blank page (no images or vector drawings)"
+                save_ocr_cache(
+                    file_hash,
+                    updated_cache,
+                    engine=engine,
+                    cache_dir=cache_dir,
+                    failed_pages=updated_failed,
+                )
                 continue
+
             pix = page.get_pixmap(dpi=render_dpi)
             png_bytes = pix.tobytes("png")
+            del pix
 
-            raw_text = (
-                _ocr_image_easyocr(png_bytes)
-                if engine == "ocr_easyocr"
-                else _ocr_image_tesseract(png_bytes)
-            )
-            del pix, png_bytes
-            cleaned = normalize_urdu_text(raw_text)
-            quality = assess_text_quality(cleaned)
+            cleaned = ""
+            quality = assess_text_quality("")
+            try:
+                raw_text = (
+                    _ocr_image_easyocr(png_bytes, enhance=False)
+                    if engine == "ocr_easyocr"
+                    else _ocr_image_tesseract(png_bytes)
+                )
+                cleaned = normalize_urdu_text(raw_text)
+                quality = assess_text_quality(cleaned)
 
-            results[pg_num] = OCRPageResult(
-                page_number=pg_num,
-                text=cleaned,
-                engine=engine,
-                quality=quality,
-            )
-            updated_cache[pg_num] = cleaned
+                # Retry failed or low-quality pages once with contrast/sharpened fallback.
+                if (not quality.is_valid) and config.OCR_RETRY_FAILED_PAGES and engine == "ocr_easyocr":
+                    retry_raw = _ocr_image_easyocr(png_bytes, enhance=True)
+                    retry_cleaned = normalize_urdu_text(retry_raw)
+                    retry_quality = assess_text_quality(retry_cleaned)
+                    if retry_quality.is_valid or retry_quality.quality_score > quality.quality_score:
+                        cleaned = retry_cleaned
+                        quality = retry_quality
+            except Exception as exc:
+                quality = assess_text_quality("")
+                updated_failed[pg_num] = f"OCR error: {exc}"
+            finally:
+                del png_bytes
+
+            if quality.is_valid:
+                updated_cache[pg_num] = cleaned
+                updated_failed.pop(pg_num, None)
+                results[pg_num] = OCRPageResult(
+                    page_number=pg_num,
+                    text=cleaned,
+                    engine=engine,
+                    quality=quality,
+                )
+            else:
+                updated_failed.setdefault(pg_num, quality.reason or "No valid text recovered after retry")
+
             if idx % config.OCR_CACHE_FLUSH_EVERY == 0 or idx == total:
-                save_ocr_cache(file_hash, updated_cache, engine=engine, cache_dir=cache_dir)
+                save_ocr_cache(
+                    file_hash,
+                    updated_cache,
+                    engine=engine,
+                    cache_dir=cache_dir,
+                    failed_pages=updated_failed,
+                )
             if idx % 5 == 0:
                 gc.collect()
             if progress_callback is not None:
@@ -237,4 +312,7 @@ def ocr_pdf_pages(
     finally:
         doc.close()
 
-    return results, f"OCR completed via {engine} for {len(missing_pages)} page(s)"
+    return results, (
+        f"OCR completed via {engine}: {len(missing_pages)} attempted, "
+        f"{len(updated_failed)} failed/empty tracked in checkpoint"
+    )

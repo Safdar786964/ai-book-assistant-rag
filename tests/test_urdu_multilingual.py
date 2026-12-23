@@ -399,3 +399,144 @@ def test_sync_library_only_books_and_skips_unchanged_without_embedding(tmp_path:
     assert res_noop.status_message == "Vector database is already up to date."
     assert len(res_noop.skipped_unchanged) == 2
 
+
+def test_ocr_checkpoint_saves_each_page_and_retries_failed(tmp_path: Path, monkeypatch):
+    from app.services import ocr_service
+
+    pdf_path = tmp_path / "scanned.pdf"
+    writer = PdfWriter()
+    # Add 2 blank pages; monkeypatch fitz page check so OCR loop runs deterministically without EasyOCR download.
+    writer.add_blank_page(width=200, height=200)
+    writer.add_blank_page(width=200, height=200)
+    with pdf_path.open("wb") as f:
+        writer.write(f)
+
+    fhash = sha256_file(pdf_path)
+    cache_dir = tmp_path / "ocr_cache"
+
+    class _FakePix:
+        def tobytes(self, fmt: str = "png"):
+            return b"fake-png"
+
+    class _FakePage:
+        def get_images(self, full: bool = True):
+            return [(1,)]
+
+        def get_drawings(self):
+            return []
+
+        def get_pixmap(self, dpi: int = 150):
+            return _FakePix()
+
+    class _FakeDoc:
+        def __len__(self):
+            return 2
+
+        def __getitem__(self, idx: int):
+            return _FakePage()
+
+        def close(self):
+            pass
+
+    monkeypatch.setitem(__import__("sys").modules, "fitz", type("FakeFitz", (), {"open": staticmethod(lambda p: _FakeDoc())}))
+    monkeypatch.setattr(ocr_service, "detect_ocr_capabilities", lambda: {"pymupdf": True, "tesseract": False, "tesseract_urdu": False, "easyocr": True})
+    monkeypatch.setattr(config, "OCR_CACHE_FLUSH_EVERY", 1)
+
+    calls: list[tuple[bool, int]] = []
+    flushes: list[int] = []
+    orig_save = ocr_service.save_ocr_cache
+
+    def _spy_save(file_hash, pages, engine="easyocr", cache_dir=None, failed_pages=None):
+        flushes.append(len(pages) + len(failed_pages or {}))
+        return orig_save(file_hash, pages, engine=engine, cache_dir=cache_dir, failed_pages=failed_pages)
+
+    monkeypatch.setattr(ocr_service, "save_ocr_cache", _spy_save)
+
+    def _fake_easyocr(png_bytes: bytes, enhance: bool = False) -> str:
+        calls.append((enhance, len(calls)))
+        # First page succeeds on enhanced retry; second page fails both passes.
+        if len(calls) == 1:
+            return ""
+        if len(calls) == 2:
+            return "مرشدِ کامل طالب کو اسمِ اللہ ذات کی تعلیم دیتا ہے۔"
+        return ""
+
+    monkeypatch.setattr(ocr_service, "_ocr_image_easyocr", _fake_easyocr)
+
+    results, _ = ocr_service.ocr_pdf_pages(
+        pdf_path=pdf_path,
+        page_numbers=[1, 2],
+        file_hash=fhash,
+        cache_dir=cache_dir,
+    )
+    assert 1 in results and results[1].quality.is_valid is True
+    assert 2 not in results
+    assert len(flushes) == 2  # Saved after EACH page
+
+    pages, failed = ocr_service.load_ocr_cache_details(fhash, cache_dir=cache_dir)
+    assert 1 in pages and 2 in failed
+
+    # Subsequent call skips already cached page 1 and failed page 2 when retry_failed=False.
+    calls.clear()
+    results2, _ = ocr_service.ocr_pdf_pages(
+        pdf_path=pdf_path,
+        page_numbers=[1, 2],
+        file_hash=fhash,
+        cache_dir=cache_dir,
+        retry_failed=False,
+    )
+    assert 1 in results2 and len(calls) == 0
+
+
+def test_agentic_rag_respects_query_rewrite_and_llm_groundedness_settings(tmp_path: Path, monkeypatch):
+    chroma_dir = tmp_path / "chroma_db"
+    books_dir = tmp_path / "books"
+    cache_dir = tmp_path / "ocr_cache"
+    conv_db = tmp_path / "conv.db"
+    books_dir.mkdir()
+
+    monkeypatch.setattr(config, "EMBEDDING_BACKEND", "local")
+    monkeypatch.setattr(config, "LOCAL_EMBED_MODEL", "fake-multilingual")
+    monkeypatch.setattr(config, "OCR_CACHE_DIR", cache_dir)
+    monkeypatch.setattr(config, "ENABLE_LOCAL_OCR", True)
+
+    pdf_path = books_dir / "noor-ul-huda-u-s.pdf"
+    _write_blank_pdf(pdf_path)
+    save_ocr_cache(
+        sha256_file(pdf_path),
+        {1: "نور الہدیٰ کے مطابق مرشدِ کامل طالب کو معرفتِ الٰہی عطا فرماتا ہے۔"},
+        cache_dir=cache_dir,
+    )
+
+    fake_emb = _MultilingualFakeEmbeddings()
+    sync_library(books_dir=books_dir, chroma_db_dir=chroma_dir, embeddings=fake_emb)
+
+    # GenericFakeChatModel yields: (1) initial query rewrite, (2) answer, (3) LLM groundedness verdict
+    fake_llm = GenericFakeChatModel(
+        messages=iter(
+            [
+                AIMessage(content="نور الہدیٰ مرشد کامل معرفت الہی"),
+                AIMessage(content="مرشدِ کامل طالب کو معرفتِ الٰہی عطا فرماتا ہے [Noor Ul Huda U S, Page 1]۔"),
+                AIMessage(content="GROUNDED"),
+            ]
+        )
+    )
+    res = run_agentic_rag(
+        question="اس کے بارے میں کیا کہا گیا ہے؟",
+        thread_id="settings_test",
+        use_hybrid=True,
+        use_reranker=False,
+        use_query_rewrite=True,
+        use_llm_groundedness=True,
+        min_relevance_score=0.05,
+        embeddings=fake_emb,
+        llm=fake_llm,
+        books_dir=books_dir,
+        chroma_db_dir=chroma_dir,
+        conversations_db_path=conv_db,
+    )
+    assert res.groundedness_ok is True
+    assert "Noor Ul Huda U S" in res.answer
+    assert "مرشد کامل" in res.effective_query
+
+

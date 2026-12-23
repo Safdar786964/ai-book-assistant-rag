@@ -131,6 +131,7 @@ def load_single_pdf(
     ocr_max_pages: int | None = None,
     ocr_cache_dir: Path | None = None,
     ocr_progress_callback: Any | None = None,
+    retry_failed_ocr: bool = False,
 ) -> BookLoadResult:
     """Extract, normalize, OCR-recover if needed, and quality-check one PDF book."""
     root = Path(books_dir or config.BOOKS_DIR)
@@ -275,6 +276,7 @@ def load_single_pdf(
             cache_dir=ocr_cache_dir,
             max_pages=effective_ocr_cap,
             progress_callback=ocr_progress_callback,
+            retry_failed=retry_failed_ocr,
         )
         for pg_num, ocr_res in ocr_results.items():
             if ocr_res.quality.is_valid:

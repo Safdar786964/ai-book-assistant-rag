@@ -65,6 +65,10 @@ class AgentState(TypedDict, total=False):
     k: int
     use_hybrid: bool
     use_reranker: bool
+    use_query_rewrite: bool
+    use_llm_groundedness: bool
+    min_relevance_score: float
+    query_rewritten: bool
     chat_history: list[dict[str, Any]]
     passages: list[dict[str, Any]]
     draft_answer: str
@@ -352,7 +356,10 @@ def run_agentic_rag(
     response_language: ResponseLanguage = "auto",
     use_hybrid: bool = True,
     use_reranker: bool = True,
-    use_llm_groundedness: bool = False,
+    use_query_rewrite: bool = False,
+    use_llm_classifier: bool | None = None,
+    use_llm_groundedness: bool | None = None,
+    min_relevance_score: float | None = None,
     max_iterations: int | None = None,
     max_retries: int | None = None,
     embeddings: Embeddings | None = None,
@@ -368,6 +375,14 @@ def run_agentic_rag(
     iter_limit = max_iterations or config.AGENT_MAX_ITERATIONS
     retry_limit = max_retries if max_retries is not None else config.AGENT_MAX_RETRIES
     top_k = k or config.DEFAULT_TOP_K
+    enable_rewrite = bool(use_query_rewrite)
+    enable_llm_cls = config.AGENT_USE_LLM_CLASSIFIER if use_llm_classifier is None else use_llm_classifier
+    enable_llm_ground = (
+        config.AGENT_USE_LLM_GROUNDEDNESS
+        if use_llm_groundedness is None
+        else use_llm_groundedness
+    )
+    min_rel = config.AGENT_MIN_RELEVANCE_SCORE if min_relevance_score is None else min_relevance_score
 
     memory = SQLiteConversationMemory(db_path=conversations_db_path)
     raw_history = memory.get_messages(thread_id) if save_to_memory else []
@@ -379,7 +394,7 @@ def run_agentic_rag(
     # Build LangGraph workflow with dependency injection for testability.
     def classify_node(state: AgentState) -> dict[str, Any]:
         step = state.get("iteration", 0) + 1
-        category = classify_question(state["question"], llm=llm, use_llm_fallback=False)
+        category = classify_question(state["question"], llm=llm, use_llm_fallback=enable_llm_cls)
         qa = analyze_query(
             state["question"],
             chroma_db_dir=chroma_db_dir,
@@ -481,6 +496,8 @@ def run_agentic_rag(
         traces = list(state.get("trace_steps", []))
         query = state.get("effective_query") or state["question"]
 
+        effective_used = query
+        rewritten_flag = bool(state.get("query_rewritten", False))
         try:
             outcome = retrieve_advanced_passages(
                 query=query,
@@ -488,7 +505,7 @@ def run_agentic_rag(
                 book_filter=state.get("book_filter"),
                 use_hybrid=state.get("use_hybrid", True),
                 use_reranker=state.get("use_reranker", True),
-                use_query_rewrite=False,
+                use_query_rewrite=bool(state.get("use_query_rewrite", False) and state.get("retry_count", 0) == 0),
                 chat_history=state.get("chat_history"),
                 embeddings=embeddings,
                 llm=llm,
@@ -497,6 +514,8 @@ def run_agentic_rag(
                 collection_name=collection_name,
             )
             passages = outcome.passages
+            effective_used = outcome.effective_query
+            rewritten_flag = rewritten_flag or outcome.query_rewritten
         except EmptyVectorStoreError:
             passages = []
 
@@ -506,10 +525,12 @@ def run_agentic_rag(
         ) or "none"
         traces.append(
             f"[{step}] Tool `book_search` retrieved {len(passages)} passage(s) "
-            f"(top score={top_score:.2f}, langs=[{lang_summary}], query='{query[:60]}')"
+            f"(top score={top_score:.2f}, langs=[{lang_summary}], query='{effective_used[:60]}')"
         )
         return {
             "passages": [asdict(p) for p in passages],
+            "effective_query": effective_used,
+            "query_rewritten": rewritten_flag,
             "retrieval_score": top_score,
             "tool_used": "book_search"
             if state.get("classification") == "book_search"
@@ -600,8 +621,8 @@ def run_agentic_rag(
             answer=state.get("draft_answer", ""),
             passages=passages,
             question=state["question"],
-            llm=llm if use_llm_groundedness else None,
-            use_llm_check=use_llm_groundedness,
+            llm=llm if enable_llm_ground else None,
+            use_llm_check=enable_llm_ground,
         )
         traces.append(f"[{step}] Groundedness check: {'PASS' if ok else 'FAIL'} ({reason})")
         updates: dict[str, Any] = {
@@ -647,7 +668,9 @@ def run_agentic_rag(
         iteration = state.get("iteration", 0)
         max_i = state.get("max_iterations", iter_limit)
 
-        needs_retry = (not passages) or (top_score < config.AGENT_MIN_RELEVANCE_SCORE)
+        needs_retry = (not passages) or (
+            top_score < state.get("min_relevance_score", config.AGENT_MIN_RELEVANCE_SCORE)
+        )
         if needs_retry and retries < max_r and iteration + 1 < max_i:
             return "retry"
         if not passages:
@@ -727,6 +750,10 @@ def run_agentic_rag(
         "k": top_k,
         "use_hybrid": use_hybrid,
         "use_reranker": use_reranker,
+        "use_query_rewrite": enable_rewrite,
+        "use_llm_groundedness": enable_llm_ground,
+        "min_relevance_score": min_rel,
+        "query_rewritten": False,
         "chat_history": prior_history,
         "passages": [],
         "retry_count": 0,

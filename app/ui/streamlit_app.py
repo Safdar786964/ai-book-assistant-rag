@@ -151,6 +151,9 @@ def _handle_question(
     use_reranker: bool,
     use_query_rewrite: bool,
     max_iterations: int,
+    max_retries: int = config.AGENT_MAX_RETRIES,
+    min_relevance_score: float = config.AGENT_MIN_RELEVANCE_SCORE,
+    use_llm_groundedness: bool = config.AGENT_USE_LLM_GROUNDEDNESS,
 ) -> None:
     with st.chat_message("user"):
         st.write(prompt)
@@ -176,7 +179,11 @@ def _handle_question(
                         response_language=lang_key,  # type: ignore[arg-type]
                         use_hybrid=use_hybrid,
                         use_reranker=use_reranker,
+                        use_query_rewrite=use_query_rewrite,
+                        use_llm_groundedness=use_llm_groundedness,
+                        min_relevance_score=min_relevance_score,
                         max_iterations=max_iterations,
+                        max_retries=max_retries,
                         conversations_db_path=config.CONVERSATIONS_DB_PATH,
                         save_to_memory=True,
                     )
@@ -405,8 +412,26 @@ def main() -> None:
             )
             use_query_rewrite = st.toggle(
                 "LLM query rewriting",
-                value=False,
-                help="Uses an extra Gemini call to rewrite follow-ups; keep off on tight free-tier quotas.",
+                value=config.ENABLE_QUERY_REWRITE,
+                help="Uses a Gemini call to rewrite follow-ups and ambiguous queries cleanly.",
+            )
+            use_llm_groundedness = st.toggle(
+                "LLM groundedness verification",
+                value=config.AGENT_USE_LLM_GROUNDEDNESS,
+                help="Runs an extra Gemini faithfulness check in addition to citation/lexical verification.",
+            )
+            max_retries = st.slider(
+                "Max retrieval retries",
+                min_value=0,
+                max_value=3,
+                value=config.AGENT_MAX_RETRIES,
+            )
+            min_relevance_score = st.slider(
+                "Min relevance threshold",
+                min_value=0.0,
+                max_value=0.8,
+                value=float(config.AGENT_MIN_RELEVANCE_SCORE),
+                step=0.05,
             )
             max_iterations = st.slider(
                 "Max agent iterations",
@@ -572,6 +597,9 @@ def main() -> None:
                         use_reranker=use_reranker,
                         use_query_rewrite=use_query_rewrite,
                         max_iterations=max_iterations,
+                        max_retries=max_retries,
+                        min_relevance_score=min_relevance_score,
+                        use_llm_groundedness=use_llm_groundedness,
                     )
                     st.rerun()
 
@@ -613,6 +641,9 @@ def main() -> None:
                 use_reranker=use_reranker,
                 use_query_rewrite=use_query_rewrite,
                 max_iterations=max_iterations,
+                max_retries=max_retries,
+                min_relevance_score=min_relevance_score,
+                use_llm_groundedness=use_llm_groundedness,
             )
             st.rerun()
 
@@ -634,6 +665,9 @@ def main() -> None:
                 use_reranker=use_reranker,
                 use_query_rewrite=use_query_rewrite,
                 max_iterations=max_iterations,
+                max_retries=max_retries,
+                min_relevance_score=min_relevance_score,
+                use_llm_groundedness=use_llm_groundedness,
             )
 
     with tab_library:
@@ -812,6 +846,11 @@ def main() -> None:
                                 book_filter=None if selected_book == "All Books" else selected_book,
                                 use_hybrid=use_hybrid,
                                 use_reranker=use_reranker,
+                                use_query_rewrite=use_query_rewrite,
+                                use_llm_groundedness=use_llm_groundedness,
+                                min_relevance_score=min_relevance_score,
+                                max_iterations=max_iterations,
+                                max_retries=max_retries,
                                 save_to_memory=False,
                             )
                         elif rag_mode == "Advanced":

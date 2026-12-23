@@ -414,6 +414,7 @@ def sync_library(
     embeddings: Embeddings | None = None,
     batch_size: int | None = None,
     only_books: list[str] | None = None,
+    retry_failed_ocr: bool = False,
 ) -> SyncResult:
     """Synchronize `books/` with persistent ChromaDB (`data/chroma_db/`).
 
@@ -527,6 +528,7 @@ def sync_library(
             file_hash=info["file_hash"],
             enable_ocr=enable_ocr,
             ocr_max_pages=ocr_max_pages,
+            retry_failed_ocr=retry_failed_ocr,
         )
 
         if is_update and source in manifest_books:

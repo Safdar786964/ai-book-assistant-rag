@@ -93,6 +93,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Max uncached OCR pages per book for this run (0=cached only, -1=all pages).",
     )
     parser.add_argument(
+        "--retry-failed",
+        action="store_true",
+        help="Retry previously failed OCR pages.",
+    )
+    parser.add_argument(
         "--threads",
         type=int,
         default=None,
@@ -164,6 +169,7 @@ def main(argv: list[str] | None = None) -> int:
             enable_ocr=True,
             ocr_max_pages=-1 if args.ocr_pages is None else args.ocr_pages,
             only_books=target_books,
+            retry_failed_ocr=args.retry_failed,
         )
         print(res.status_message)
         for fname, err in res.failed_books:
@@ -175,6 +181,7 @@ def main(argv: list[str] | None = None) -> int:
             rebuild=args.rebuild,
             ocr_max_pages=args.ocr_pages,
             only_books=target_books,
+            retry_failed_ocr=args.retry_failed,
         )
         print(res.status_message)
         for fname, err in res.failed_books:

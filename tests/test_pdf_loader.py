@@ -91,7 +91,8 @@ def test_load_single_pdf_extracts_text_and_metadata(tmp_path: Path):
     assert meta["source"].endswith("sultan_bahoo_guide.pdf")
 
 
-def test_load_single_pdf_handles_scanned_encrypted_and_corrupted(tmp_path: Path):
+def test_load_single_pdf_handles_scanned_encrypted_and_corrupted(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(config, "OCR_CACHE_DIR", tmp_path / "ocr_cache")
     blank_pdf = tmp_path / "scanned.pdf"
     encrypted_pdf = tmp_path / "locked.pdf"
     broken_pdf = tmp_path / "corrupt.pdf"
@@ -112,7 +113,8 @@ def test_load_single_pdf_handles_scanned_encrypted_and_corrupted(tmp_path: Path)
     assert bad_res.status == "failed"
 
 
-def test_load_books_library_reports_counts_and_skips_duplicates(tmp_path: Path):
+def test_load_books_library_reports_counts_and_skips_duplicates(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(config, "OCR_CACHE_DIR", tmp_path / "ocr_cache")
     _write_text_pdf(tmp_path / "alpha.pdf", "Alpha content")
     _write_text_pdf(tmp_path / "alpha_copy.pdf", "Alpha content")
     _write_blank_pdf(tmp_path / "scanned_only.pdf")
