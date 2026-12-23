@@ -66,7 +66,7 @@ GEMINI_TEMPERATURE: float = float(os.getenv("GEMINI_TEMPERATURE", "0.2"))
 # ---------------------------------------------------------------------------
 # App Branding
 # ---------------------------------------------------------------------------
-APP_TITLE: str = "Sultan Bahoo Books Assistant"
+APP_TITLE: str = "Books Assistant RAG System"
 APP_SUBTITLE: str = "Your Personal Bilingual Knowledge Library (English & Urdu)"
 
 

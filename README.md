@@ -1,8 +1,8 @@
-# Sultan Bahoo Books Assistant – Chat with Your Books
+# Books Assistant RAG System – Chat with Your Books
 
 **Your Personal Bilingual Knowledge Library (English & Urdu)**
 
-Sultan Bahoo Books Assistant is a Retrieval-Augmented Generation (RAG) application built with Python, LangChain, ChromaDB, Google Gemini (`gemini-embedding-001` & `gemini-3.5-flash-lite`), and Streamlit. Upload or place PDF books inside `books/`, index them incrementally into a persistent local ChromaDB vector store, ask questions in English or Urdu across one or multiple books, inspect source page citations and excerpts, and generate grounded book summaries.
+Books Assistant RAG System is a Retrieval-Augmented Generation (RAG) application built with Python, LangChain, ChromaDB, Google Gemini (`gemini-embedding-001` & `gemini-3.5-flash-lite`), and Streamlit. Upload or place PDF books inside `books/`, index them incrementally into a persistent local ChromaDB vector store, ask questions in English or Urdu across one or multiple books, inspect source page citations and excerpts, and generate grounded book summaries.
 
 ---
 
