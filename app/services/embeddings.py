@@ -28,18 +28,31 @@ class MissingAPIKeyError(RuntimeError):
         )
 
 
-@lru_cache(maxsize=2)
+@lru_cache(maxsize=1)
 def _load_sentence_transformer(model_name: str):
+    config.apply_cpu_resource_limits(apply_torch=True)
     from sentence_transformers import SentenceTransformer
 
     return SentenceTransformer(model_name, device="cpu")
 
 
+@lru_cache(maxsize=128)
+def _cached_query_embedding(model_name: str, formatted_query: str) -> tuple[float, ...]:
+    model = _load_sentence_transformer(model_name)
+    vec = model.encode(
+        formatted_query,
+        normalize_embeddings=True,
+        show_progress_bar=False,
+    )
+    return tuple(float(x) for x in vec.tolist())
+
+
 class MultilingualLocalEmbeddings(Embeddings):
     """LangChain-compatible wrapper around local SentenceTransformer multilingual models."""
 
-    def __init__(self, model_name: str | None = None) -> None:
+    def __init__(self, model_name: str | None = None, batch_size: int | None = None) -> None:
         self.model_name = model_name or config.LOCAL_EMBED_MODEL
+        self.batch_size = max(1, batch_size or config.EMBED_BATCH_SIZE)
         self._is_e5 = "e5" in self.model_name.lower()
 
     def _format_docs(self, texts: list[str]) -> list[str]:
@@ -56,22 +69,22 @@ class MultilingualLocalEmbeddings(Embeddings):
         if not texts:
             return []
         model = _load_sentence_transformer(self.model_name)
-        vectors = model.encode(
-            self._format_docs(texts),
-            batch_size=16,
-            normalize_embeddings=True,
-            show_progress_bar=False,
-        )
-        return [vec.tolist() for vec in vectors]
+        formatted = self._format_docs(texts)
+        all_vecs: list[list[float]] = []
+        step = max(1, config.EMBED_BATCH_SIZE if self.batch_size is None else self.batch_size)
+        for start in range(0, len(formatted), step):
+            batch = formatted[start : start + step]
+            vectors = model.encode(
+                batch,
+                batch_size=step,
+                normalize_embeddings=True,
+                show_progress_bar=False,
+            )
+            all_vecs.extend(vec.tolist() for vec in vectors)
+        return all_vecs
 
     def embed_query(self, text: str) -> list[float]:
-        model = _load_sentence_transformer(self.model_name)
-        vec = model.encode(
-            self._format_query(text),
-            normalize_embeddings=True,
-            show_progress_bar=False,
-        )
-        return vec.tolist()
+        return list(_cached_query_embedding(self.model_name, self._format_query(text)))
 
 
 def get_active_embedding_spec(

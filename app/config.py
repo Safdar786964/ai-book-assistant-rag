@@ -106,6 +106,52 @@ ENABLE_LOCAL_OCR: bool = os.getenv("ENABLE_LOCAL_OCR", "true").strip().lower() i
 }
 OCR_DPI: int = int(os.getenv("OCR_DPI", "150"))
 OCR_MAX_NEW_PAGES: int = int(os.getenv("OCR_MAX_NEW_PAGES", "15"))  # 0=cache-only, <0=unlimited
+OCR_CACHE_FLUSH_EVERY: int = max(1, int(os.getenv("OCR_CACHE_FLUSH_EVERY", "2")))
+OCR_MAX_IMAGE_SIDE: int = max(400, int(os.getenv("OCR_MAX_IMAGE_SIDE", "1100")))
+OCR_PAUSE_SECONDS: float = max(0.0, float(os.getenv("OCR_PAUSE_SECONDS", "0.0")))
+
+# ---------------------------------------------------------------------------
+# Laptop CPU-Only Resource Limits (Thread & Batch Controls)
+# ---------------------------------------------------------------------------
+CPU_THREADS: int = max(1, int(os.getenv("CPU_THREADS", "2")))
+EMBED_BATCH_SIZE: int = max(1, int(os.getenv("EMBED_BATCH_SIZE", "8")))
+CHROMA_ADD_BATCH_SIZE: int = max(1, int(os.getenv("CHROMA_ADD_BATCH_SIZE", "16")))
+RERANK_BATCH_SIZE: int = max(1, int(os.getenv("RERANK_BATCH_SIZE", "8")))
+
+
+def apply_cpu_resource_limits(
+    threads: int | None = None,
+    apply_torch: bool = False,
+) -> int:
+    """Enforce bounded CPU thread counts and disable noisy tokenizer parallelism."""
+    detected = os.cpu_count() or 2
+    effective = min(max(1, threads if threads is not None else CPU_THREADS), detected)
+
+    os.environ["TOKENIZERS_PARALLELISM"] = "false"
+    for var in (
+        "OMP_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+        "VECLIB_MAXIMUM_THREADS",
+    ):
+        os.environ[var] = str(effective)
+
+    if apply_torch:
+        try:
+            import torch
+
+            torch.set_num_threads(effective)
+            try:
+                torch.set_num_interop_threads(1)
+            except RuntimeError:
+                pass
+        except Exception:
+            pass
+    return effective
+
+
+apply_cpu_resource_limits(apply_torch=False)
 
 # ---------------------------------------------------------------------------
 # App Branding

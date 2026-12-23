@@ -431,6 +431,34 @@ def main() -> None:
                 step=50,
             )
 
+        with st.expander("Laptop CPU & OCR limits", icon=":material/memory:"):
+            cpu_threads = st.slider(
+                "Max CPU threads",
+                min_value=1,
+                max_value=8,
+                value=min(config.CPU_THREADS, 8),
+                help="Caps Torch/BLAS threads so your laptop stays responsive.",
+            )
+            embed_batch_sz = st.slider(
+                "Embedding batch size",
+                min_value=2,
+                max_value=32,
+                value=min(max(config.EMBED_BATCH_SIZE, 2), 32),
+                step=2,
+            )
+            ocr_pages_cap = st.number_input(
+                "New OCR pages per book sync (0 = cache only)",
+                min_value=0,
+                max_value=50,
+                value=max(0, min(config.OCR_MAX_NEW_PAGES, 50)),
+                step=5,
+            )
+            if int(cpu_threads) != config.CPU_THREADS:
+                config.CPU_THREADS = int(cpu_threads)
+                config.apply_cpu_resource_limits(threads=config.CPU_THREADS, apply_torch=False)
+            config.EMBED_BATCH_SIZE = int(embed_batch_sz)
+            config.OCR_MAX_NEW_PAGES = int(ocr_pages_cap)
+
         st.subheader("Library sync")
         if st.button("Sync / index books", icon=":material/sync:", width="stretch", type="primary"):
             _run_sync(rebuild=False, chunk_size=int(chunk_size), chunk_overlap=int(chunk_overlap))
@@ -638,7 +666,7 @@ def main() -> None:
             st.subheader("Library inventory")
             if st.button("Run offline PDF & chunk check", icon=":material/fact_check:"):
                 with st.spinner("Scanning and extracting PDFs locally (no API key needed)..."):
-                    report = load_books_library(config.BOOKS_DIR)
+                    report = load_books_library(config.BOOKS_DIR, ocr_max_pages=0)
                     split_preview = split_book_documents(
                         report.all_documents,
                         chunk_size=int(chunk_size),

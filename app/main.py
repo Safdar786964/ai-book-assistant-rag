@@ -78,7 +78,31 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--ocr-all",
         action="store_true",
-        help="Run unlimited local Urdu/English OCR on all remaining scanned pages and rebuild index.",
+        help="Run sequential local Urdu/English OCR on remaining scanned pages (scope via --book to test one book first).",
+    )
+    parser.add_argument(
+        "--book",
+        type=str,
+        default=None,
+        help="Restrict --sync or --ocr-all to a single book filename/title (e.g. asrar-ul-qadri.pdf).",
+    )
+    parser.add_argument(
+        "--ocr-pages",
+        type=int,
+        default=None,
+        help="Max uncached OCR pages per book for this run (0=cached only, -1=all pages).",
+    )
+    parser.add_argument(
+        "--threads",
+        type=int,
+        default=None,
+        help="Limit CPU worker threads for embeddings/reranking/OCR (default from CPU_THREADS).",
+    )
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=None,
+        help="Override embedding/vector batch size for low-RAM CPU execution.",
     )
     parser.add_argument(
         "--eval",
@@ -122,19 +146,36 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    if args.threads is not None:
+        config.CPU_THREADS = max(1, args.threads)
+        config.apply_cpu_resource_limits(threads=config.CPU_THREADS, apply_torch=True)
+    if args.batch_size is not None:
+        config.EMBED_BATCH_SIZE = max(1, args.batch_size)
+        config.CHROMA_ADD_BATCH_SIZE = max(1, args.batch_size)
+
     if args.inspect:
         return run_offline_check()
 
+    target_books = [args.book] if args.book else None
+
     if args.ocr_all:
-        config.OCR_MAX_NEW_PAGES = -1
-        res = sync_library(rebuild=True)
+        res = sync_library(
+            rebuild=args.rebuild,
+            enable_ocr=True,
+            ocr_max_pages=-1 if args.ocr_pages is None else args.ocr_pages,
+            only_books=target_books,
+        )
         print(res.status_message)
         for fname, err in res.failed_books:
             print(f"Failed [{fname}]: {err}", file=sys.stderr)
         return 1 if (res.api_key_missing or res.failed_books) else 0
 
     if args.sync:
-        res = sync_library(rebuild=args.rebuild)
+        res = sync_library(
+            rebuild=args.rebuild,
+            ocr_max_pages=args.ocr_pages,
+            only_books=target_books,
+        )
         print(res.status_message)
         for fname, err in res.failed_books:
             print(f"Failed [{fname}]: {err}", file=sys.stderr)

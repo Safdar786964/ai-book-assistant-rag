@@ -388,6 +388,20 @@ def get_library_stats(
     )
 
 
+def _matches_book_selector(info: dict[str, Any], selectors: list[str]) -> bool:
+    file_name = str(info.get("file_name", "")).lower()
+    stem = Path(file_name).stem.lower()
+    book_name = normalize_book_title(Path(file_name)).lower()
+    source = str(info.get("source", "")).lower()
+    for raw in selectors:
+        target = raw.strip().lower()
+        if not target:
+            continue
+        if target in {file_name, stem, book_name, source} or target in file_name or target in book_name:
+            return True
+    return False
+
+
 def sync_library(
     books_dir: Path | None = None,
     chroma_db_dir: Path | None = None,
@@ -398,23 +412,25 @@ def sync_library(
     enable_ocr: bool | None = None,
     ocr_max_pages: int | None = None,
     embeddings: Embeddings | None = None,
-    batch_size: int = 50,
+    batch_size: int | None = None,
+    only_books: list[str] | None = None,
 ) -> SyncResult:
     """Synchronize `books/` with persistent ChromaDB (`data/chroma_db/`).
 
-    Automatically rebuilds when `rebuild=True` or when the configured embedding model
-    differs from the model used to build the existing ChromaDB collection.
+    Automatically rebuilds when `rebuild=True` (unless scoped via `only_books`) or
+    when the configured embedding model differs from the existing ChromaDB collection.
     """
     target_books = Path(books_dir or config.BOOKS_DIR)
     target_chroma = Path(chroma_db_dir or config.CHROMA_DB_DIR)
     target_collection = collection_name or config.CHROMA_COLLECTION_NAME
     manifest_path = target_chroma / "index_manifest.json"
+    effective_batch_size = max(1, batch_size or config.CHROMA_ADD_BATCH_SIZE)
 
     active_backend, active_model = get_active_embedding_spec()
     existing_manifest = load_manifest(manifest_path)
     model_changed = _manifest_model_mismatch(existing_manifest, active_backend, active_model)
 
-    if rebuild or (model_changed and embeddings is None):
+    if (rebuild and not only_books) or (model_changed and embeddings is None):
         clear_vector_store(target_chroma, manifest_path)
 
     manifest = load_manifest(manifest_path)
@@ -423,14 +439,20 @@ def sync_library(
     manifest_books: dict[str, dict[str, Any]] = manifest.setdefault("books", {})
 
     canonical_disk, duplicates = _scan_disk_files(target_books)
+    if only_books:
+        canonical_disk = {
+            src: info for src, info in canonical_disk.items() if _matches_book_selector(info, only_books)
+        }
     result = SyncResult(
-        discovered_books=len(canonical_disk) + len(duplicates),
-        duplicate_books=[f"{Path(src).name} (duplicate of {orig})" for src, orig in duplicates],
+        discovered_books=len(canonical_disk) + (0 if only_books else len(duplicates)),
+        duplicate_books=[] if only_books else [f"{Path(src).name} (duplicate of {orig})" for src, orig in duplicates],
         rebuilt_for_model_change=bool(model_changed and not rebuild and embeddings is None),
     )
 
-    # 1. Remove deleted books from ChromaDB and manifest.
-    removed_sources = [src for src in list(manifest_books.keys()) if src not in canonical_disk]
+    # 1. Remove deleted books from ChromaDB and manifest (full sync only).
+    removed_sources = (
+        [] if only_books else [src for src in list(manifest_books.keys()) if src not in canonical_disk]
+    )
     for src in removed_sources:
         entry = manifest_books.pop(src)
         old_ids = entry.get("chunk_ids") or []
@@ -460,7 +482,9 @@ def sync_library(
         ):
             result.ocr_required_books.append(info["file_name"])
             continue
-        is_update = existing is not None and existing.get("file_hash") != info["file_hash"]
+        is_update = existing is not None and (
+            existing.get("file_hash") != info["file_hash"] or bool(rebuild and only_books)
+        )
         to_process.append((source, info, is_update))
 
     if not to_process:
@@ -568,8 +592,8 @@ def sync_library(
         embedded_so_far = len(chunks) - len(pending_pairs)
 
         try:
-            for start in range(0, len(pending_pairs), batch_size):
-                batch = pending_pairs[start : start + batch_size]
+            for start in range(0, len(pending_pairs), effective_batch_size):
+                batch = pending_pairs[start : start + effective_batch_size]
                 batch_docs = [pair[0] for pair in batch]
                 batch_ids = [pair[1] for pair in batch]
                 _add_batch_with_retry(vector_store, batch_docs, batch_ids)

@@ -302,3 +302,100 @@ def test_agentic_rag_urdu_groundedness_and_routing(tmp_path: Path, monkeypatch):
     assert res.query_language == "ur"
     assert res.groundedness_ok is True
     assert res.passages[0].book_name == "Noor Ul Huda U S"
+
+
+def test_cpu_resource_limits_small_batches_and_query_cache(monkeypatch):
+    import os
+
+    applied = config.apply_cpu_resource_limits(threads=2, apply_torch=False)
+    assert 1 <= applied <= 2
+    assert os.environ["OMP_NUM_THREADS"] == str(applied)
+    assert os.environ["TOKENIZERS_PARALLELISM"] == "false"
+
+    batch_sizes_seen: list[int] = []
+    query_calls = 0
+
+    class _FakeVec:
+        def __init__(self, vals):
+            self._vals = vals
+
+        def tolist(self):
+            return list(self._vals)
+
+    class _FakeST:
+        def encode(self, inputs, **kwargs):
+            nonlocal query_calls
+            if isinstance(inputs, list):
+                batch_sizes_seen.append(len(inputs))
+                return [_FakeVec([1.0, 0.0]) for _ in inputs]
+            query_calls += 1
+            return _FakeVec([0.5, 0.5])
+
+    emb_module._cached_query_embedding.cache_clear()
+    monkeypatch.setattr(emb_module, "_load_sentence_transformer", lambda name: _FakeST())
+    monkeypatch.setattr(config, "EMBEDDING_BACKEND", "local")
+    monkeypatch.setattr(config, "EMBED_BATCH_SIZE", 2)
+
+    model = emb_module.MultilingualLocalEmbeddings(model_name="fake-e5", batch_size=2)
+    doc_vecs = model.embed_documents(["d1", "d2", "d3", "d4", "d5"])
+    assert len(doc_vecs) == 5
+    assert batch_sizes_seen == [2, 2, 1]
+
+    # Repeated identical query hits LRU cache instead of recomputing.
+    q1 = model.embed_query("مرشد کامل")
+    q2 = model.embed_query("مرشد کامل")
+    assert q1 == q2
+    assert query_calls == 1
+
+
+def test_sync_library_only_books_and_skips_unchanged_without_embedding(tmp_path: Path, monkeypatch):
+    books_dir = tmp_path / "books"
+    chroma_dir = tmp_path / "chroma_db"
+    cache_dir = tmp_path / "ocr_cache"
+    books_dir.mkdir()
+
+    monkeypatch.setattr(config, "EMBEDDING_BACKEND", "local")
+    monkeypatch.setattr(config, "LOCAL_EMBED_MODEL", "fake-multilingual")
+    monkeypatch.setattr(config, "OCR_CACHE_DIR", cache_dir)
+    monkeypatch.setattr(config, "ENABLE_LOCAL_OCR", True)
+
+    p1 = books_dir / "asrar-ul-qadri.pdf"
+    p2 = books_dir / "noor-ul-huda-u-s.pdf"
+    _write_blank_pdf(p1)
+    writer2 = PdfWriter()
+    writer2.add_blank_page(width=210, height=220)
+    with p2.open("wb") as f:
+        writer2.write(f)
+    save_ocr_cache(sha256_file(p1), {1: "اسرار القادری میں مرشد اور فقر کا ذکر ہے۔"}, cache_dir=cache_dir)
+    save_ocr_cache(sha256_file(p2), {1: "نور الہدیٰ میں اسمِ اللہ ذات کی معرفت بیان ہوئی ہے۔"}, cache_dir=cache_dir)
+
+    fake_emb = _MultilingualFakeEmbeddings()
+    # Sync ONLY one Urdu book first.
+    res1 = sync_library(
+        books_dir=books_dir,
+        chroma_db_dir=chroma_dir,
+        embeddings=fake_emb,
+        only_books=["asrar-ul-qadri.pdf"],
+    )
+    assert res1.added_books == ["asrar-ul-qadri.pdf"]
+    assert res1.total_chunks == 1
+
+    # Sync second book cleanly without deleting the first book.
+    res2 = sync_library(
+        books_dir=books_dir,
+        chroma_db_dir=chroma_dir,
+        embeddings=fake_emb,
+        only_books=["noor-ul-huda-u-s.pdf"],
+    )
+    assert res2.added_books == ["noor-ul-huda-u-s.pdf"]
+    assert res2.total_chunks == 2
+
+    # Subsequent full sync avoids loading embeddings or re-indexing unchanged books.
+    monkeypatch.setattr(
+        "app.services.vector_store.get_embeddings_model",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Should not load embeddings when up to date!")),
+    )
+    res_noop = sync_library(books_dir=books_dir, chroma_db_dir=chroma_dir)
+    assert res_noop.status_message == "Vector database is already up to date."
+    assert len(res_noop.skipped_unchanged) == 2
+

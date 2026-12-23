@@ -114,14 +114,17 @@ python run.py
 # Offline PDF & chunk inspection (no API key needed)
 python run.py --inspect
 
-# Incremental index sync to ChromaDB (local multilingual embeddings; OCR cached locally)
+# Test OCR & indexing on one Urdu book first (CPU-limited, small batches)
+python run.py --sync --book "asrar-ul-qadri.pdf" --threads 2 --batch-size 8 --ocr-pages 5
+
+# Incremental index sync to ChromaDB (skips unchanged books with zero re-indexing)
 python run.py --sync
 
 # Rebuild vector database from scratch (required after switching embedding models)
 python run.py --rebuild
 
-# Optional: run full unlimited local OCR across all scanned Urdu pages & rebuild
-python run.py --ocr-all
+# Optional: run full sequential local OCR on remaining scanned Urdu pages
+python run.py --ocr-all --threads 2 --batch-size 8
 
 # Run multilingual evaluation (add --eval-ragas for RAGAS LLM metrics)
 python run.py --eval

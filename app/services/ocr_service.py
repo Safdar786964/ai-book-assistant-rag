@@ -10,9 +10,11 @@ Results are cached per PDF SHA-256 in `data/ocr_cache/<file_hash>.json`.
 
 from __future__ import annotations
 
+import gc
 import json
 import shutil
 import subprocess
+import time
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -76,6 +78,7 @@ def detect_ocr_capabilities() -> dict[str, bool]:
 
 @lru_cache(maxsize=1)
 def _get_easyocr_reader():
+    config.apply_cpu_resource_limits(apply_torch=True)
     import easyocr
 
     return easyocr.Reader(["ur", "en"], gpu=False, verbose=False)
@@ -135,9 +138,12 @@ def _ocr_image_easyocr(png_bytes: bytes) -> str:
     from PIL import Image
 
     image = Image.open(io.BytesIO(png_bytes)).convert("RGB")
+    max_side = config.OCR_MAX_IMAGE_SIDE
+    if max(image.size) > max_side:
+        image.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
     arr = np.array(image)
     reader = _get_easyocr_reader()
-    results = reader.readtext(arr, detail=0, paragraph=True)
+    results = reader.readtext(arr, detail=0, paragraph=True, batch_size=1)
     return "\n".join(str(line).strip() for line in results if str(line).strip())
 
 
@@ -209,6 +215,7 @@ def ocr_pdf_pages(
                 if engine == "ocr_easyocr"
                 else _ocr_image_tesseract(png_bytes)
             )
+            del pix, png_bytes
             cleaned = normalize_urdu_text(raw_text)
             quality = assess_text_quality(cleaned)
 
@@ -219,10 +226,14 @@ def ocr_pdf_pages(
                 quality=quality,
             )
             updated_cache[pg_num] = cleaned
-            if idx % 5 == 0 or idx == total:
+            if idx % config.OCR_CACHE_FLUSH_EVERY == 0 or idx == total:
                 save_ocr_cache(file_hash, updated_cache, engine=engine, cache_dir=cache_dir)
+            if idx % 5 == 0:
+                gc.collect()
             if progress_callback is not None:
                 progress_callback(idx, total, pg_num)
+            if config.OCR_PAUSE_SECONDS > 0 and idx < total:
+                time.sleep(config.OCR_PAUSE_SECONDS)
     finally:
         doc.close()
 

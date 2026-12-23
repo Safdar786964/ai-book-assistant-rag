@@ -27,8 +27,9 @@ class RerankResult:
     note: str = ""
 
 
-@lru_cache(maxsize=2)
+@lru_cache(maxsize=1)
 def _get_cross_encoder(model_name: str):
+    config.apply_cpu_resource_limits(apply_torch=True)
     from sentence_transformers import CrossEncoder
 
     return CrossEncoder(model_name, device="cpu")
@@ -71,7 +72,14 @@ def rerank_passages(
             raw_scores = [float(s) for s in scorer(pairs)]
         else:
             encoder = _get_cross_encoder(target_model)
-            raw_scores = [float(s) for s in encoder.predict(pairs)]
+            raw_scores = [
+                float(s)
+                for s in encoder.predict(
+                    pairs,
+                    batch_size=config.RERANK_BATCH_SIZE,
+                    show_progress_bar=False,
+                )
+            ]
     except Exception as exc:
         return RerankResult(
             passages=passages[:limit],
