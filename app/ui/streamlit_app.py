@@ -19,6 +19,7 @@ from app.services.agentic_rag import AgenticRAGResponse, run_agentic_rag
 from app.services.embeddings import MissingAPIKeyError
 from app.services.evaluator import EvalSampleInput, EvaluationSummary, evaluate_with_ragas
 from app.services.memory import SQLiteConversationMemory
+from app.services.ocr_service import detect_ocr_capabilities
 from app.services.pdf_loader import load_books_library
 from app.services.rag_pipeline import RAGResponse, ask_books, ask_books_advanced, summarize_book
 from app.services.retriever import EmptyVectorStoreError, RetrievedPassage
@@ -34,11 +35,11 @@ st.set_page_config(
 )
 
 SUGGESTED_QUESTIONS: dict[str, str] = {
+    ":material/translate: مرشدِ کامل کی پہچان (نور الہدیٰ)": "نور الہدیٰ کے مطابق مرشدِ کامل کی کیا پہچان ہے؟",
     ":material/auto_stories: Teachings on Faqr (EN)": "What does Sultan Bahoo say about Faqr and a Faqeer?",
     ":material/translate: فقر اور فقیر (اردو)": "سلطان باہو کے نزدیک فقر اور فقیر کی کیا اہمیت ہے؟",
     ":material/search: Find Tawajjah passages": "Find passages mentioning Tawajjah and Arif",
     ":material/translate: ذکر اور فکر (اردو)": "سلطان باہو کے ابیات میں ذکر اور فکر کا کیا کردار بیان کیا گیا ہے؟",
-    ":material/translate: عشق اور ایمان (اردو)": "عشق اور ایمان کے بارے میں سلطان باہو نے اپنے ابیات میں کیا فرمایا ہے؟",
 }
 
 
@@ -80,16 +81,29 @@ def _render_sources(passages: list[RetrievedPassage], expanded: bool = False) ->
                         else []
                     )
                     method_label = "+".join(methods) if methods else "vector"
+                    lang_code = passage.metadata.get("book_language") or passage.metadata.get("page_language") or "en"
+                    lang_label = {"ur": "Urdu", "en": "English", "mixed": "Mixed"}.get(str(lang_code), str(lang_code))
                     st.markdown(
                         f":blue-badge[Page {passage.page_number}] "
                         f":green-badge[Score {passage.score:.2f}] "
+                        f":orange-badge[{lang_label}] "
                         f":gray-badge[{method_label}]"
                     )
+                score_parts: list[str] = []
+                if passage.metadata.get("vector_score") is not None:
+                    score_parts.append(f"Vector: {float(passage.metadata['vector_score']):.3f}")
+                if passage.metadata.get("raw_bm25_score") is not None:
+                    score_parts.append(f"BM25: {float(passage.metadata['raw_bm25_score']):.3f}")
+                if passage.metadata.get("rrf_score") is not None:
+                    score_parts.append(f"RRF: {float(passage.metadata['rrf_score']):.4f}")
+                if passage.metadata.get("rerank_score") is not None:
+                    score_parts.append(f"Rerank: {float(passage.metadata['rerank_score']):.3f}")
                 excerpt = passage.content.strip()
                 if len(excerpt) > 650:
                     excerpt = excerpt[:650].rstrip() + "..."
                 st.write(excerpt)
-                st.caption(f"Source file: `{passage.source or passage.file_name}`")
+                caption_extra = f" | {' | '.join(score_parts)}" if score_parts else ""
+                st.caption(f"Source file: `{passage.source or passage.file_name}`{caption_extra}")
 
 
 def _render_agent_trace(msg: dict[str, Any]) -> None:
@@ -294,7 +308,14 @@ def main() -> None:
             else:
                 st.badge("Gemini API key missing", icon=":material/key:", color="orange")
 
-            if stats.has_unindexed_changes:
+            st.caption(f"Embeddings: `{stats.embed_backend}` (`{stats.embed_model}`)")
+            ocr_caps = detect_ocr_capabilities()
+            ocr_ready = [k for k in ("pymupdf", "easyocr", "tesseract") if ocr_caps.get(k)]
+            st.caption(f"OCR tools: {', '.join(ocr_ready) if ocr_ready else 'none detected'}")
+
+            if stats.embedding_model_changed:
+                st.warning("Embedding model changed — click Rebuild database.", icon=":material/sync_problem:")
+            elif stats.has_unindexed_changes:
                 st.caption(f"{stats.pending_book_count} book(s) pending index sync")
             elif stats.indexed_book_count > 0:
                 st.caption("Library index is up to date")
@@ -303,6 +324,9 @@ def main() -> None:
 
         # Conversation Memory (SQLite)
         st.subheader("Conversations (SQLite)")
+        if "pending_thread_id" in st.session_state:
+            st.session_state.active_thread_id = st.session_state.pop("pending_thread_id")
+
         threads = memory.list_threads()
         thread_labels = {
             t["thread_id"]: f"{t['title']} ({t['message_count']} msgs)"
@@ -324,7 +348,7 @@ def main() -> None:
         with conv_cols[1]:
             if st.button("New", icon=":material/add_comment:", width="stretch"):
                 new_tid = memory.create_thread(title="New Chat")
-                st.session_state.active_thread_id = new_tid
+                st.session_state["pending_thread_id"] = new_tid
                 st.rerun()
 
         st.subheader("Search & answer settings")
@@ -639,7 +663,11 @@ def main() -> None:
             table_rows = [
                 {
                     "Book title": b["book_name"],
-                    "File name": b["file_name"],
+                    "Language": {"ur": "Urdu", "en": "English", "mixed": "Mixed"}.get(
+                        str(b.get("book_language", "en")), str(b.get("book_language", "en"))
+                    ),
+                    "Quality": round(float(b.get("quality_score", 0.0)), 2),
+                    "Extraction": b.get("extraction_method", "-"),
                     "Pages": b["pages"],
                     "Chunks": b["chunks"],
                     "Size": format_file_size(b["size_bytes"]) if b["size_bytes"] else "-",
@@ -652,12 +680,14 @@ def main() -> None:
                 width="stretch",
                 hide_index=True,
                 column_config={
-                    "Book title": st.column_config.TextColumn("Book title", width=200),
-                    "File name": st.column_config.TextColumn("File name", width=200),
+                    "Book title": st.column_config.TextColumn("Book title", width=190),
+                    "Language": st.column_config.TextColumn("Language", width=80),
+                    "Quality": st.column_config.NumberColumn("Quality", format="%.2f", width=70),
+                    "Extraction": st.column_config.TextColumn("Extraction", width=120),
                     "Pages": st.column_config.NumberColumn("Pages", width=65),
                     "Chunks": st.column_config.NumberColumn("Chunks", width=70),
-                    "Size": st.column_config.TextColumn("Size", width=80),
-                    "Status": st.column_config.TextColumn("Status", width=135),
+                    "Size": st.column_config.TextColumn("Size", width=75),
+                    "Status": st.column_config.TextColumn("Status", width=130),
                 },
             )
         else:
@@ -722,9 +752,19 @@ def main() -> None:
                 "Offline checks use zero API calls; enabling RAGAS runs LLM-based Faithfulness, "
                 "Answer Relevancy, and Context Precision."
             )
+            eval_preset = st.selectbox(
+                "Preset multilingual evaluation queries",
+                options=[
+                    "نور الہدیٰ کے مطابق مرشدِ کامل کی کیا پہچان ہے؟",
+                    "What does Sultan Bahoo say about Faqr?",
+                    "What does Noor ul Huda say about the perfect spiritual guide (Murshid-e-Kamil)?",
+                    "سلطان باہو کے نزدیک ذکرِ الٰہی اور تصورِ اسمِ اللہ ذات کی کیا فضیلت ہے؟",
+                ],
+                key="eval_preset_select",
+            )
             eval_question = st.text_input(
                 "Test question",
-                value="What does Sultan Bahoo say about Faqr?",
+                value=eval_preset,
             )
             eval_reference = st.text_input(
                 "Optional expected reference answer",
@@ -792,6 +832,25 @@ def main() -> None:
             with st.container(border=True):
                 st.markdown("**Generated Answer Evaluated**")
                 st.write(run_res.answer)
+            if run_res.passages:
+                st.markdown("**Retrieval & Reranking Diagnostics**")
+                diag_rows = [
+                    {
+                        "Rank": i,
+                        "Book": p.book_name,
+                        "Lang": p.metadata.get("book_language", p.metadata.get("page_language", "?")),
+                        "Page": p.page_number,
+                        "Score": round(float(p.score), 3),
+                        "Vector": round(float(p.metadata["vector_score"]), 3) if p.metadata.get("vector_score") is not None else None,
+                        "BM25": round(float(p.metadata["raw_bm25_score"]), 3) if p.metadata.get("raw_bm25_score") is not None else None,
+                        "RRF": round(float(p.metadata["rrf_score"]), 4) if p.metadata.get("rrf_score") is not None else None,
+                        "Rerank": round(float(p.metadata["rerank_score"]), 3) if p.metadata.get("rerank_score") is not None else None,
+                        "Methods": "+".join(p.metadata.get("retrieval_methods") or []),
+                        "Snippet": p.content.strip().replace("\n", " ")[:120],
+                    }
+                    for i, p in enumerate(run_res.passages, start=1)
+                ]
+                st.dataframe(pd.DataFrame(diag_rows), width="stretch", hide_index=True)
             _render_sources(run_res.passages, expanded=False)
 
 

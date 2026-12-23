@@ -59,11 +59,11 @@ DEFAULT_RESPONSE_LANGUAGE: str = os.getenv("RESPONSE_LANGUAGE", "auto").strip().
 # ---------------------------------------------------------------------------
 # Stage 2 — Advanced RAG Defaults (Hybrid BM25 + RRF + Reranker + Query Rewrite)
 # ---------------------------------------------------------------------------
-RETRIEVAL_CANDIDATE_K: int = int(os.getenv("RETRIEVAL_CANDIDATE_K", "15"))
+RETRIEVAL_CANDIDATE_K: int = int(os.getenv("RETRIEVAL_CANDIDATE_K", "30"))
 RRF_K: int = int(os.getenv("RRF_K", "60"))
 HYBRID_VECTOR_WEIGHT: float = float(os.getenv("HYBRID_VECTOR_WEIGHT", "1.0"))
 HYBRID_BM25_WEIGHT: float = float(os.getenv("HYBRID_BM25_WEIGHT", "1.0"))
-RERANKER_MODEL: str = os.getenv("RERANKER_MODEL", "cross-encoder/ms-marco-MiniLM-L-6-v2")
+RERANKER_MODEL: str = os.getenv("RERANKER_MODEL", "cross-encoder/mmarco-mMiniLMv2-L12-H384-v1")
 ENABLE_HYBRID_SEARCH: bool = os.getenv("ENABLE_HYBRID_SEARCH", "true").strip().lower() in {
     "1",
     "true",
@@ -89,11 +89,23 @@ AGENT_MAX_RETRIES: int = int(os.getenv("AGENT_MAX_RETRIES", "1"))
 AGENT_MIN_RELEVANCE_SCORE: float = float(os.getenv("AGENT_MIN_RELEVANCE_SCORE", "0.20"))
 
 # ---------------------------------------------------------------------------
-# Google Gemini Models (Phase 5)
+# Embedding & Local OCR Settings (Multilingual Urdu + English)
 # ---------------------------------------------------------------------------
+EMBEDDING_BACKEND: str = os.getenv("EMBEDDING_BACKEND", "local").strip().lower()
+LOCAL_EMBED_MODEL: str = os.getenv("LOCAL_EMBED_MODEL", "intfloat/multilingual-e5-small")
+
 GEMINI_EMBED_MODEL: str = os.getenv("GEMINI_EMBED_MODEL", "gemini-embedding-001")
 GEMINI_CHAT_MODEL: str = os.getenv("GEMINI_CHAT_MODEL", "gemini-3.5-flash-lite")
 GEMINI_TEMPERATURE: float = float(os.getenv("GEMINI_TEMPERATURE", "0.2"))
+
+OCR_CACHE_DIR: Path = _resolve_dir("OCR_CACHE_DIR", "data/ocr_cache")
+ENABLE_LOCAL_OCR: bool = os.getenv("ENABLE_LOCAL_OCR", "true").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+}
+OCR_DPI: int = int(os.getenv("OCR_DPI", "150"))
+OCR_MAX_NEW_PAGES: int = int(os.getenv("OCR_MAX_NEW_PAGES", "15"))  # 0=cache-only, <0=unlimited
 
 # ---------------------------------------------------------------------------
 # App Branding

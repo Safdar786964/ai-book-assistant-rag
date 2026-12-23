@@ -16,16 +16,18 @@ from rank_bm25 import BM25Okapi
 
 from app import config
 from app.services.retriever import EmptyVectorStoreError, RetrievedPassage
+from app.services.urdu_text import normalize_urdu_for_search
 
 # Match ASCII/Latin words/numbers as well as Urdu/Arabic Unicode script words.
 _TOKEN_PATTERN = re.compile(r"[a-zA-Z0-9]+|[\u0600-\u06FF]+")
 
 
 def tokenize_multilingual(text: str) -> list[str]:
-    """Tokenize English and Urdu/Arabic text for BM25 matching."""
+    """Tokenize and normalize English and Urdu/Arabic text for BM25 matching."""
     if not text:
         return []
-    tokens = _TOKEN_PATTERN.findall(text.lower())
+    normalized = normalize_urdu_for_search(text)
+    tokens = _TOKEN_PATTERN.findall(normalized)
     return [tok for tok in tokens if len(tok) > 1 or ("\u0600" <= tok <= "\u06ff")]
 
 
@@ -95,6 +97,7 @@ def bm25_search(
     query: str,
     k: int = 10,
     book_filter: str | None = None,
+    language_filter: set[str] | None = None,
     chroma_db_dir: Path | None = None,
     collection_name: str | None = None,
     raise_if_empty: bool = False,
@@ -130,9 +133,13 @@ def bm25_search(
         if book_filter and book_filter != "All Books":
             if meta.get("book_name") != book_filter:
                 continue
+        if language_filter:
+            lang = meta.get("page_language") or meta.get("book_language")
+            if lang not in language_filter:
+                continue
         scored_indices.append((idx, score_val))
 
-    # On tiny corpora (e.g. <= 2 chunks), BM25Okapi IDF can equal 0.0 when a term appears
+    # On tiny corpora (e.g. <= 4 chunks), BM25Okapi IDF can equal 0.0 when a term appears
     # in >= 50% of chunks. Fall back to smoothed term-frequency overlap in that edge case.
     if not scored_indices and corpus.doc_count <= 4:
         q_set = set(query_tokens)
@@ -140,6 +147,10 @@ def bm25_search(
             meta = corpus.metadatas[idx]
             if book_filter and book_filter != "All Books":
                 if meta.get("book_name") != book_filter:
+                    continue
+            if language_filter:
+                lang = meta.get("page_language") or meta.get("book_language")
+                if lang not in language_filter:
                     continue
             hits = sum(doc_toks.count(tok) for tok in q_set)
             if hits > 0:

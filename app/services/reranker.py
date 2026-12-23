@@ -31,7 +31,7 @@ class RerankResult:
 def _get_cross_encoder(model_name: str):
     from sentence_transformers import CrossEncoder
 
-    return CrossEncoder(model_name)
+    return CrossEncoder(model_name, device="cpu")
 
 
 def _sigmoid(value: float) -> float:

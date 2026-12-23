@@ -1,0 +1,229 @@
+"""Free local Urdu & English OCR service with persistent disk caching.
+
+Uses PyMuPDF (`fitz`) to render scanned PDF pages cleanly without needing Poppler,
+and extracts Urdu + English text using:
+  1. Tesseract OCR (`urd+eng`) if installed with Urdu traineddata, or
+  2. EasyOCR (`['ur', 'en']`, CPU mode) as a pure-Python local fallback.
+
+Results are cached per PDF SHA-256 in `data/ocr_cache/<file_hash>.json`.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+
+from app import config
+from app.services.urdu_text import TextQualityReport, assess_text_quality, normalize_urdu_text
+
+
+@dataclass
+class OCRPageResult:
+    """OCR result for a single scanned PDF page."""
+
+    page_number: int
+    text: str
+    engine: str
+    quality: TextQualityReport
+
+
+@lru_cache(maxsize=1)
+def detect_ocr_capabilities() -> dict[str, bool]:
+    """Detect which free local OCR engines are available on this machine."""
+    tess_bin = shutil.which("tesseract") is not None
+    tess_urdu = False
+    if tess_bin:
+        try:
+            proc = subprocess.run(
+                ["tesseract", "--list-langs"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            langs = {line.strip().lower() for line in proc.stdout.splitlines()}
+            tess_urdu = "urd" in langs
+        except Exception:
+            tess_urdu = False
+
+    has_fitz = False
+    try:
+        import fitz  # noqa: F401
+
+        has_fitz = True
+    except ImportError:
+        pass
+
+    has_easyocr = False
+    try:
+        import easyocr  # noqa: F401
+
+        has_easyocr = True
+    except ImportError:
+        pass
+
+    return {
+        "pymupdf": has_fitz,
+        "tesseract": tess_bin,
+        "tesseract_urdu": tess_urdu,
+        "easyocr": has_easyocr,
+    }
+
+
+@lru_cache(maxsize=1)
+def _get_easyocr_reader():
+    import easyocr
+
+    return easyocr.Reader(["ur", "en"], gpu=False, verbose=False)
+
+
+def _cache_file_path(file_hash: str, cache_dir: Path | None = None) -> Path:
+    root = Path(cache_dir or config.OCR_CACHE_DIR)
+    root.mkdir(parents=True, exist_ok=True)
+    return root / f"{file_hash}.json"
+
+
+def load_ocr_cache(file_hash: str, cache_dir: Path | None = None) -> dict[int, str]:
+    """Load cached OCR page texts `{page_number: text}` for `file_hash`."""
+    path = _cache_file_path(file_hash, cache_dir)
+    if not path.exists():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        pages = raw.get("pages", {}) if isinstance(raw, dict) else {}
+        return {int(k): str(v) for k, v in pages.items() if str(v).strip()}
+    except Exception:
+        return {}
+
+
+def save_ocr_cache(
+    file_hash: str,
+    pages: dict[int, str],
+    engine: str = "easyocr",
+    cache_dir: Path | None = None,
+) -> None:
+    """Persist OCR page texts to `data/ocr_cache/<file_hash>.json`."""
+    path = _cache_file_path(file_hash, cache_dir)
+    payload = {
+        "file_hash": file_hash,
+        "engine": engine,
+        "pages": {str(k): v for k, v in sorted(pages.items())},
+    }
+    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def _ocr_image_tesseract(png_bytes: bytes) -> str:
+    import io
+
+    import pytesseract
+    from PIL import Image
+
+    image = Image.open(io.BytesIO(png_bytes))
+    caps = detect_ocr_capabilities()
+    lang = "urd+eng" if caps["tesseract_urdu"] else "eng"
+    return pytesseract.image_to_string(image, lang=lang)
+
+
+def _ocr_image_easyocr(png_bytes: bytes) -> str:
+    import io
+
+    import numpy as np
+    from PIL import Image
+
+    image = Image.open(io.BytesIO(png_bytes)).convert("RGB")
+    arr = np.array(image)
+    reader = _get_easyocr_reader()
+    results = reader.readtext(arr, detail=0, paragraph=True)
+    return "\n".join(str(line).strip() for line in results if str(line).strip())
+
+
+def ocr_pdf_pages(
+    pdf_path: Path,
+    page_numbers: list[int],
+    file_hash: str,
+    dpi: int | None = None,
+    cache_dir: Path | None = None,
+    max_pages: int | None = None,
+    progress_callback: Any | None = None,
+) -> tuple[dict[int, OCRPageResult], str]:
+    """Run cached local OCR on requested 1-based `page_numbers` of `pdf_path`."""
+    cached = load_ocr_cache(file_hash, cache_dir)
+    results: dict[int, OCRPageResult] = {}
+
+    missing_pages: list[int] = []
+    for pg in page_numbers:
+        if pg in cached:
+            cleaned = normalize_urdu_text(cached[pg])
+            results[pg] = OCRPageResult(
+                page_number=pg,
+                text=cleaned,
+                engine="ocr_cache",
+                quality=assess_text_quality(cleaned),
+            )
+        else:
+            missing_pages.append(pg)
+
+    if not missing_pages:
+        return results, "Loaded from OCR cache"
+
+    if max_pages is not None:
+        missing_pages = missing_pages[:max_pages]
+
+    caps = detect_ocr_capabilities()
+    if not caps["pymupdf"]:
+        return results, "PyMuPDF not installed; cannot render scanned PDF pages for OCR."
+
+    if caps["tesseract"] and caps["tesseract_urdu"]:
+        engine = "ocr_tesseract"
+    elif caps["easyocr"]:
+        engine = "ocr_easyocr"
+    elif caps["tesseract"]:
+        engine = "ocr_tesseract_eng"
+    else:
+        return results, "No local OCR engine installed (install easyocr or tesseract with urd)."
+
+    import fitz
+
+    render_dpi = dpi or config.OCR_DPI
+    doc = fitz.open(str(pdf_path))
+    updated_cache = dict(cached)
+
+    try:
+        total = len(missing_pages)
+        for idx, pg_num in enumerate(missing_pages, start=1):
+            if pg_num < 1 or pg_num > len(doc):
+                continue
+            page = doc[pg_num - 1]
+            # Skip truly blank pages (no images or vector drawings) so empty pages don't trigger heavy OCR.
+            if not page.get_images(full=True) and not page.get_drawings():
+                continue
+            pix = page.get_pixmap(dpi=render_dpi)
+            png_bytes = pix.tobytes("png")
+
+            raw_text = (
+                _ocr_image_easyocr(png_bytes)
+                if engine == "ocr_easyocr"
+                else _ocr_image_tesseract(png_bytes)
+            )
+            cleaned = normalize_urdu_text(raw_text)
+            quality = assess_text_quality(cleaned)
+
+            results[pg_num] = OCRPageResult(
+                page_number=pg_num,
+                text=cleaned,
+                engine=engine,
+                quality=quality,
+            )
+            updated_cache[pg_num] = cleaned
+            if idx % 5 == 0 or idx == total:
+                save_ocr_cache(file_hash, updated_cache, engine=engine, cache_dir=cache_dir)
+            if progress_callback is not None:
+                progress_callback(idx, total, pg_num)
+    finally:
+        doc.close()
+
+    return results, f"OCR completed via {engine} for {len(missing_pages)} page(s)"

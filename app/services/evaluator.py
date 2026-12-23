@@ -19,6 +19,7 @@ from langchain_core.language_models.chat_models import BaseChatModel
 
 from app.services.embeddings import MissingAPIKeyError, get_embeddings_model
 from app.services.rag_pipeline import get_chat_model
+from app.services.urdu_text import normalize_urdu_for_search
 from app.utils.helpers import mask_secrets
 
 
@@ -56,28 +57,30 @@ def evaluate_locally(samples: list[EvalSampleInput]) -> EvaluationSummary:
     for item in samples:
         ans = (item.answer or "").strip()
         ans_lower = ans.lower()
-        context_blob = " ".join(item.contexts).lower()
+        ans_norm = normalize_urdu_for_search(ans)
+        context_norm = normalize_urdu_for_search(" ".join(item.contexts))
 
         has_citation = bool(
-            re.search(r"\[[^\]]+page\s*\d+[^\]]*\]", ans, re.IGNORECASE)
+            re.search(r"\[[^\]]*(page|صفحہ)\s*\d*[^\]]*\]", ans, re.IGNORECASE)
             or re.search(r"\bpage\s+\d+\b", ans, re.IGNORECASE)
             or "صفحہ" in ans
         )
         cit_score = 1.0 if has_citation else 0.0
 
-        ans_tokens = set(re.findall(r"[a-zA-Z]{4,}|[\u0600-\u06FF]{2,}", ans_lower))
-        if ans_tokens and context_blob:
-            overlap = sum(1 for tok in ans_tokens if tok in context_blob) / len(ans_tokens)
+        ans_tokens = set(re.findall(r"[a-zA-Z]{4,}|[\u0600-\u06FF]{2,}", ans_norm))
+        if ans_tokens and context_norm:
+            overlap = sum(1 for tok in ans_tokens if tok in context_norm) / len(ans_tokens)
         else:
             overlap = 0.0
 
         ref_overlap = None
         if item.reference.strip():
+            ref_norm = normalize_urdu_for_search(item.reference)
             ref_tokens = set(
-                re.findall(r"[a-zA-Z]{4,}|[\u0600-\u06FF]{2,}", item.reference.lower())
+                re.findall(r"[a-zA-Z]{4,}|[\u0600-\u06FF]{2,}", ref_norm)
             )
             if ref_tokens:
-                ref_overlap = sum(1 for tok in ref_tokens if tok in ans_lower) / len(ref_tokens)
+                ref_overlap = sum(1 for tok in ref_tokens if tok in ans_norm or tok in ans_lower) / len(ref_tokens)
                 ref_scores.append(ref_overlap)
 
         citation_scores.append(cit_score)

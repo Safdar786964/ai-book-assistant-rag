@@ -15,9 +15,13 @@ ragas>=0.2.0
 langgraph>=1.0.0
 langgraph-checkpoint-sqlite>=2.0.0
 
-# Vector Store & PDF Processing
+# Vector Store & PDF Processing (with Multilingual OCR & RTL support)
 chromadb>=0.5.0
 pypdf>=4.0.0
+pymupdf>=1.24.0
+python-bidi>=0.6.0
+pytesseract>=0.3.10
+easyocr>=1.7.0
 
 # Configuration & UI
 python-dotenv>=1.0.0

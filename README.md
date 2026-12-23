@@ -2,23 +2,24 @@
 
 **Your Personal Bilingual Knowledge Library (English & Urdu)**
 
-Books Assistant RAG System is a modular Retrieval-Augmented Generation (RAG) application built with Python, LangChain, LangGraph, ChromaDB, BM25, Sentence Transformers, Google Gemini (`gemini-embedding-001` & `gemini-3.5-flash-lite`), RAGAS, SQLite, and Streamlit. It supports **Standard RAG**, **Stage 2 Advanced RAG**, and **Stage 5 Agentic RAG** with English and Urdu Q&A, page citations, and free-tier-friendly fallbacks.
+Books Assistant RAG System is a modular bilingual Retrieval-Augmented Generation (RAG) application built with Python, LangChain, LangGraph, ChromaDB, BM25, Sentence Transformers (`intfloat/multilingual-e5-small` & `cross-encoder/mmarco-mMiniLMv2-L12-H384-v1`), PyMuPDF + EasyOCR/Tesseract local Urdu OCR, Google Gemini (`gemini-3.5-flash-lite`), RAGAS, SQLite, and Streamlit. It supports **Standard RAG**, **Stage 2 Advanced RAG**, and **Stage 5 Agentic RAG** with English, Urdu, and cross-language Q&A, page citations, and CPU-friendly local retrieval.
 
 ---
 
 ## 1. Key Capabilities
 
-### Core PDF & Vector Store Pipeline
-- **Safe Recursive PDF Ingestion (`app/services/pdf_loader.py`)**: Scans `books/` recursively, detects exact SHA-256 duplicates, unlocks empty-password PDFs, flags scanned/image-only PDFs as **OCR Required**, and isolates encrypted/corrupted files.
-- **Chunking (`app/services/text_splitter.py`)**: Splits documents with `RecursiveCharacterTextSplitter` (`chunk_size=1000`, `chunk_overlap=200`) and deterministic chunk IDs.
-- **Persistent Incremental ChromaDB (`app/services/vector_store.py`)**: Stores embeddings in `data/chroma_db/` with `index_manifest.json` tracking added, modified, and removed PDFs, plus `429` rate-limit retries and resumable batching.
+### Core PDF, Multilingual OCR & Vector Store Pipeline
+- **Safe Recursive PDF Ingestion (`app/services/pdf_loader.py`)**: Scans `books/` recursively, detects exact SHA-256 duplicates, compares `PyMuPDF` and `PyPDFLoader` output using Urdu readability/quality checks, unlocks empty-password PDFs, and isolates encrypted/corrupted files.
+- **Urdu/English RTL Normalization & OCR (`app/services/urdu_text.py`, `app/services/ocr_service.py`)**: Repairs visually reversed presentation-form RTL text runs, normalizes Arabic/Urdu character variants for BM25, filters corrupted fragments, and runs cached local OCR (`data/ocr_cache/`) on scanned Urdu PDFs via Tesseract (`urd+eng`) or pure-Python EasyOCR (`['ur', 'en']`).
+- **Chunking (`app/services/text_splitter.py`)**: Splits documents with `RecursiveCharacterTextSplitter` (`chunk_size=1000`, `chunk_overlap=200`) and deterministic chunk IDs while preserving book/page language, quality score, and extraction method.
+- **Persistent Multilingual ChromaDB (`app/services/vector_store.py`)**: Uses local CPU-friendly **`intfloat/multilingual-e5-small`** embeddings by default (`EMBEDDING_BACKEND=local`, configurable to `BAAI/bge-m3` or `gemini`), stores vectors in `data/chroma_db/`, tracks model changes in `index_manifest.json`, and automatically rebuilds when the embedding model changes.
 
-### Stage 2 — Advanced RAG
+### Stage 2 — Multilingual Advanced RAG
 - **LLM-Based Query Rewriting (`app/services/query_rewriter.py`)**: Converts conversational follow-ups and bilingual queries into standalone search queries (toggleable to save free-tier RPM).
-- **BM25 Lexical Search (`app/services/bm25_retriever.py`)**: Multilingual English/Urdu (`[\u0600-\u06FF]+`) BM25 index built locally over existing ChromaDB chunks with zero API calls.
-- **Hybrid Search + Reciprocal Rank Fusion (`app/services/retriever.py`)**: Combines ChromaDB vector results and BM25 lexical results using RRF (`score = sum(w / (60 + rank))`).
-- **Local Cross-Encoder Re-Ranking (`app/services/reranker.py`)**: Re-ranks candidate passages locally using `sentence-transformers` (`cross-encoder/ms-marco-MiniLM-L-6-v2`) with graceful fallback if offline.
-- **RAG Evaluation (`app/services/evaluator.py`)**: Supports **RAGAS** (`Faithfulness`, `ResponseRelevancy`, `LLMContextPrecisionWithoutReference`) alongside zero-API offline heuristic grounding checks.
+- **BM25 Lexical Search (`app/services/bm25_retriever.py`)**: Normalizes Urdu/Arabic script variants and strips diacritics before BM25 tokenization with optional language filtering.
+- **Language-Aware Dual-Pool Hybrid Search + RRF (`app/services/retriever.py`)**: Detects query language (`ur` / `en` / `mixed`) and explicitly requested book titles (including Urdu aliases like `"نور الہدیٰ"`), retrieves a larger candidate pool (`RETRIEVAL_CANDIDATE_K=30`) with language-balanced Urdu pools so English books do not dominate Urdu queries, and fuses via RRF (`score = sum(w / (60 + rank))`).
+- **Multilingual Cross-Encoder Re-Ranking (`app/services/reranker.py`)**: Re-ranks candidates locally on CPU using `cross-encoder/mmarco-mMiniLMv2-L12-H384-v1`.
+- **RAG Evaluation & Diagnostics (`app/services/evaluator.py`)**: Supports **RAGAS** alongside zero-API offline checks and per-passage retrieval diagnostics (Book language, Vector/BM25/RRF/Rerank scores).
 
 ### Stage 5 — Agentic RAG
 - **LangGraph Workflow (`app/services/agentic_rag.py`)**: Stateful graph with strict `max_iterations` (`10`) and `max_retries` (`1`) bounds to prevent infinite loops.
@@ -40,12 +41,13 @@ User Question (English or Urdu)
         │              ──► out_of_scope     ──► Safe Refusal (EN / UR)
         │              ──► book_summary     ──► Book Summarization Tool
         ▼
-[Stage 2 Hybrid Retrieval]
+[Stage 2 Multilingual Hybrid Retrieval]
+  ├─ Query Language & Requested Book Detection (EN / UR / Book Aliases)
   ├─ Optional LLM Query Rewrite
-  ├─ ChromaDB Vector Search (gemini-embedding-001)
-  ├─ Local BM25 Search (rank_bm25)
-  ├─ Reciprocal Rank Fusion (RRF)
-  └─ Local CrossEncoder Re-Ranking (sentence-transformers)
+  ├─ ChromaDB Multilingual Vector Search (intfloat/multilingual-e5-small)
+  ├─ Local Urdu-Normalized BM25 Search + Urdu Dual-Pool Balance
+  ├─ Reciprocal Rank Fusion (RRF, candidate_k=30)
+  └─ Local Multilingual CrossEncoder Re-Ranking (mmarco-mMiniLMv2-L12-H384-v1)
         │
         ▼
 [Conditional Check] ──(empty / low relevance)──► Query Rewrite & Retry
@@ -66,10 +68,12 @@ Final Grounded Answer + Inline [Book Name, Page X] Citations + Trace
 
 | Module | Role |
 | :--- | :--- |
-| `app/services/bm25_retriever.py` | Local multilingual BM25 index over `data/chroma_db/` chunks |
+| `app/services/urdu_text.py` | Urdu RTL presentation-form repair, script normalization, quality scoring |
+| `app/services/ocr_service.py` | Local PyMuPDF + Tesseract/EasyOCR Urdu/English OCR with disk cache |
+| `app/services/bm25_retriever.py` | Local Urdu-normalized BM25 index over `data/chroma_db/` chunks |
 | `app/services/query_rewriter.py` | Gemini query rewriting with rate-limit fallback |
-| `app/services/reranker.py` | Local `CrossEncoder` re-ranking (`sentence-transformers`) |
-| `app/services/retriever.py` | RRF fusion + `retrieve_advanced_passages` orchestrator |
+| `app/services/reranker.py` | Local multilingual `CrossEncoder` re-ranking (`sentence-transformers`) |
+| `app/services/retriever.py` | Language/book analyzer, dual-pool RRF fusion, `retrieve_advanced_passages` |
 | `app/services/evaluator.py` | RAGAS + offline zero-API RAG quality evaluation |
 | `app/services/memory.py` | SQLite conversation threads + LangGraph `SqliteSaver` |
 | `app/services/agentic_rag.py` | LangGraph router, tools, retries, groundedness check, loop bounds |
@@ -110,12 +114,22 @@ python run.py
 # Offline PDF & chunk inspection (no API key needed)
 python run.py --inspect
 
-# Incremental index sync to ChromaDB (requires GOOGLE_API_KEY)
+# Incremental index sync to ChromaDB (local multilingual embeddings; OCR cached locally)
 python run.py --sync
 
+# Rebuild vector database from scratch (required after switching embedding models)
+python run.py --rebuild
+
+# Optional: run full unlimited local OCR across all scanned Urdu pages & rebuild
+python run.py --ocr-all
+
+# Run multilingual evaluation (add --eval-ragas for RAGAS LLM metrics)
+python run.py --eval
+python run.py --eval --eval-ragas
+
 # Ask via Agentic RAG (default), Advanced RAG, or Standard RAG
+python run.py --ask "نور الہدیٰ کے مطابق مرشدِ کامل کی کیا پہچان ہے؟" --mode agentic --lang urdu
 python run.py --ask "What does Sultan Bahoo say about Faqr?" --mode agentic
-python run.py --ask "سلطان باہو کے نزدیک فقر کیا ہے؟" --mode advanced --lang urdu
 ```
 
 ---

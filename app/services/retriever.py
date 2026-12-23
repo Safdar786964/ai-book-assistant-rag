@@ -10,11 +10,133 @@ import chromadb
 from langchain_core.embeddings import Embeddings
 
 from app import config
+from app.services.urdu_text import LanguageCode, detect_text_language, normalize_urdu_for_search
 from app.services.vector_store import get_chroma_vector_store
 
 
 class EmptyVectorStoreError(RuntimeError):
     """Raised when querying before any books have been indexed into ChromaDB."""
+
+
+@dataclass
+class QueryAnalysis:
+    """Detected query language and explicitly requested book filter (if any)."""
+
+    query: str
+    language: LanguageCode
+    requested_book: str | None = None
+    matched_books: list[str] = field(default_factory=list)
+
+
+_BOOK_ALIASES: list[tuple[tuple[str, ...], tuple[str, ...]]] = [
+    # (query alias substrings, matching normalized book_name substrings in priority order)
+    (
+        ("نور الہدی", "نورالہدی", "noor ul huda", "noor-ul-huda", "nu r ul huda", "light of guidance"),
+        ("noor ul huda", "nu r ul huda"),
+    ),
+    (
+        ("اسرار القادری", "اسرارالقادری", "asrar ul qadri", "asrar-ul-qadri"),
+        ("asrar ul qadri",),
+    ),
+    (
+        ("کلید التوحید", "kaleeda", "kaleed ul toheed", "kaleed-ul-toheed"),
+        ("kaleeda ul toheed",),
+    ),
+    (
+        ("عقل بیدار", "aql e bedar", "aql-e-bedar"),
+        ("aql e bedar",),
+    ),
+    (
+        ("شمس العارفین", "shams ul arifeen", "shams-ul-arifeen"),
+        ("shams ul arifeen",),
+    ),
+    (
+        ("رومی", "rumi"),
+        ("rumi and bahoo",),
+    ),
+    (
+        ("heart deeper", "ابیات باہو", "abyat"),
+        ("heart deeper than ocean",),
+    ),
+    (
+        ("living legacy",),
+        ("sultan bahoo living legacy",),
+    ),
+]
+
+
+def _get_indexed_book_languages(
+    chroma_db_dir: Path | None = None,
+    collection_name: str | None = None,
+) -> dict[str, str]:
+    """Return `{book_name: book_language}` for books currently in ChromaDB."""
+    target_dir = Path(chroma_db_dir or config.CHROMA_DB_DIR)
+    target_collection = collection_name or config.CHROMA_COLLECTION_NAME
+    if not target_dir.exists():
+        return {}
+    try:
+        client = chromadb.PersistentClient(path=str(target_dir))
+        col = client.get_collection(name=target_collection)
+        metas = col.get(include=["metadatas"]).get("metadatas") or []
+    except Exception:
+        return {}
+    books: dict[str, str] = {}
+    for m in metas:
+        if not m:
+            continue
+        bname = str(m.get("book_name", "")).strip()
+        if bname and bname not in books:
+            books[bname] = str(m.get("book_language", m.get("page_language", "unknown")))
+    return books
+
+
+def analyze_query(
+    query: str,
+    available_books: dict[str, str] | None = None,
+    chroma_db_dir: Path | None = None,
+    collection_name: str | None = None,
+) -> QueryAnalysis:
+    """Detect query language and any explicitly requested book title (Urdu or English)."""
+    lang = detect_text_language(query)
+    norm_q = normalize_urdu_for_search(query)
+    books_map = (
+        available_books
+        if available_books is not None
+        else _get_indexed_book_languages(chroma_db_dir, collection_name)
+    )
+
+    matched: list[str] = []
+    # Direct name match first
+    for bname in books_map:
+        if bname.lower() in norm_q:
+            matched.append(bname)
+
+    # Alias match (covers Urdu titles -> Urdu/English books)
+    if not matched:
+        for aliases, name_patterns in _BOOK_ALIASES:
+            if any(normalize_urdu_for_search(alias) in norm_q for alias in aliases):
+                for pat in name_patterns:
+                    for bname in books_map:
+                        if pat in bname.lower() and bname not in matched:
+                            matched.append(bname)
+
+    requested_book: str | None = None
+    if matched:
+        if lang == "ur":
+            ur_matches = [b for b in matched if books_map.get(b) in ("ur", "mixed")]
+            requested_book = ur_matches[0] if ur_matches else matched[0]
+        elif lang == "en":
+            en_matches = [b for b in matched if books_map.get(b) in ("en", "mixed")]
+            requested_book = en_matches[0] if en_matches else matched[0]
+        else:
+            requested_book = matched[0]
+
+    return QueryAnalysis(
+        query=query,
+        language=lang,
+        requested_book=requested_book,
+        matched_books=matched,
+    )
 
 
 @dataclass
@@ -107,6 +229,7 @@ def retrieve_relevant_passages(
     query: str,
     k: int | None = None,
     book_filter: str | None = None,
+    language_filter: list[str] | None = None,
     embeddings: Embeddings | None = None,
     chroma_db_dir: Path | None = None,
     collection_name: str | None = None,
@@ -126,25 +249,34 @@ def retrieve_relevant_passages(
         collection_name=target_collection,
     )
 
-    if store._collection.count() == 0:
+    total_docs = store._collection.count()
+    if total_docs == 0:
         raise EmptyVectorStoreError(
             "No indexed book chunks found in ChromaDB. Please index your books first."
         )
 
-    search_filter: dict[str, Any] | None = None
+    clauses: list[dict[str, Any]] = []
     if book_filter and book_filter != "All Books":
-        search_filter = {"book_name": book_filter}
+        clauses.append({"book_name": book_filter})
+    if language_filter:
+        clauses.append({"page_language": {"$in": language_filter}})
+
+    if len(clauses) == 1:
+        search_filter: dict[str, Any] | None = clauses[0]
+    elif len(clauses) > 1:
+        search_filter = {"$and": clauses}
+    else:
+        search_filter = None
 
     results = store.similarity_search_with_score(
         cleaned_query,
-        k=top_k,
+        k=min(top_k, total_docs),
         filter=search_filter,
     )
 
     passages: list[RetrievedPassage] = []
     for doc, distance in results:
         meta = dict(doc.metadata or {})
-        # Chroma cosine distance is in [0, 2]; convert to bounded similarity score.
         similarity = max(0.0, min(1.0, 1.0 - float(distance))) if distance is not None else 0.0
         meta.setdefault("retrieval_method", "vector")
         meta["vector_score"] = round(similarity, 4)
@@ -178,13 +310,22 @@ def retrieve_advanced_passages(
     chroma_db_dir: Path | None = None,
     collection_name: str | None = None,
 ) -> RetrievalOutcome:
-    """Stage 2 Advanced RAG retrieval: Query Rewrite -> Vector + BM25 -> RRF -> Reranker."""
+    """Language-aware Stage 2 retrieval: Analyze -> Rewrite -> Dual-Pool Vector + BM25 -> RRF -> Rerank."""
     from app.services.bm25_retriever import bm25_search
     from app.services.query_rewriter import rewrite_query
     from app.services.reranker import rerank_passages
 
     top_k = k or config.DEFAULT_TOP_K
     cand_k = max(top_k, candidate_k or config.RETRIEVAL_CANDIDATE_K)
+
+    analysis = analyze_query(
+        query,
+        chroma_db_dir=chroma_db_dir,
+        collection_name=collection_name,
+    )
+    effective_book_filter = book_filter
+    if (not effective_book_filter or effective_book_filter == "All Books") and analysis.requested_book:
+        effective_book_filter = analysis.requested_book
 
     rewrite_res = rewrite_query(
         question=query,
@@ -194,51 +335,101 @@ def retrieve_advanced_passages(
     )
     effective_query = rewrite_res.rewritten_query
 
-    vector_passages = retrieve_relevant_passages(
+    # 1. Global dense search (respecting requested book filter if detected/selected).
+    vector_global = retrieve_relevant_passages(
         query=effective_query,
         k=cand_k if (use_hybrid or use_reranker) else top_k,
-        book_filter=book_filter,
+        book_filter=effective_book_filter,
         embeddings=embeddings,
         chroma_db_dir=chroma_db_dir,
         collection_name=collection_name,
     )
+
+    # Fallback if an explicit book filter returned zero hits (e.g. partial index)
+    if not vector_global and effective_book_filter and not book_filter:
+        effective_book_filter = None
+        vector_global = retrieve_relevant_passages(
+            query=effective_query,
+            k=cand_k,
+            book_filter=None,
+            embeddings=embeddings,
+            chroma_db_dir=chroma_db_dir,
+            collection_name=collection_name,
+        )
+
+    ranked_lists: list[list[RetrievedPassage]] = [vector_global]
+    weights: list[float] = [config.HYBRID_VECTOR_WEIGHT]
+
+    # 2. Language-targeted dense pool for Urdu queries so English books do not crowd out Urdu chunks.
+    if analysis.language == "ur" and (not effective_book_filter or effective_book_filter == "All Books"):
+        vector_urdu = retrieve_relevant_passages(
+            query=effective_query,
+            k=cand_k,
+            book_filter=None,
+            language_filter=["ur", "mixed"],
+            embeddings=embeddings,
+            chroma_db_dir=chroma_db_dir,
+            collection_name=collection_name,
+        )
+        if vector_urdu:
+            ranked_lists.append(vector_urdu)
+            weights.append(config.HYBRID_VECTOR_WEIGHT * 1.25)
 
     bm25_passages: list[RetrievedPassage] = []
     if use_hybrid:
         bm25_passages = bm25_search(
             query=effective_query,
             k=cand_k,
-            book_filter=book_filter,
+            book_filter=effective_book_filter,
             chroma_db_dir=chroma_db_dir,
             collection_name=collection_name,
             raise_if_empty=False,
         )
-        # Also run BM25 on the original query if LLM rewriting changed wording.
-        if rewrite_res.was_rewritten:
-            orig_bm25 = bm25_search(
+        if bm25_passages:
+            ranked_lists.append(bm25_passages)
+            weights.append(config.HYBRID_BM25_WEIGHT)
+
+        if analysis.language == "ur" and (not effective_book_filter or effective_book_filter == "All Books"):
+            bm25_urdu = bm25_search(
                 query=query,
                 k=cand_k,
-                book_filter=book_filter,
+                book_filter=None,
+                language_filter={"ur", "mixed"},
                 chroma_db_dir=chroma_db_dir,
                 collection_name=collection_name,
                 raise_if_empty=False,
             )
-            fused_passages = reciprocal_rank_fusion(
-                [vector_passages, bm25_passages, orig_bm25],
-                weights=[config.HYBRID_VECTOR_WEIGHT, config.HYBRID_BM25_WEIGHT, 0.7],
-                rrf_k=config.RRF_K,
+            if bm25_urdu:
+                ranked_lists.append(bm25_urdu)
+                weights.append(config.HYBRID_BM25_WEIGHT * 1.25)
+
+        if rewrite_res.was_rewritten:
+            orig_bm25 = bm25_search(
+                query=query,
+                k=cand_k,
+                book_filter=effective_book_filter,
+                chroma_db_dir=chroma_db_dir,
+                collection_name=collection_name,
+                raise_if_empty=False,
             )
-        else:
-            fused_passages = reciprocal_rank_fusion(
-                [vector_passages, bm25_passages],
-                weights=[config.HYBRID_VECTOR_WEIGHT, config.HYBRID_BM25_WEIGHT],
-                rrf_k=config.RRF_K,
-            )
+            if orig_bm25:
+                ranked_lists.append(orig_bm25)
+                weights.append(0.8)
+
+        fused_passages = reciprocal_rank_fusion(
+            ranked_lists,
+            weights=weights,
+            rrf_k=config.RRF_K,
+        )
     else:
-        fused_passages = vector_passages
+        fused_passages = (
+            reciprocal_rank_fusion(ranked_lists, weights=weights, rrf_k=config.RRF_K)
+            if len(ranked_lists) > 1
+            else vector_global
+        )
 
     rerank_res = rerank_passages(
-        query=effective_query,
+        query=query if analysis.language == "ur" else effective_query,
         passages=fused_passages,
         top_k=top_k,
         enabled=use_reranker,
@@ -252,7 +443,7 @@ def retrieve_advanced_passages(
         query_rewritten=rewrite_res.was_rewritten,
         used_hybrid=use_hybrid,
         used_reranker=rerank_res.applied,
-        vector_count=len(vector_passages),
+        vector_count=len(vector_global),
         bm25_count=len(bm25_passages),
         reranker_note=rerank_res.note,
     )

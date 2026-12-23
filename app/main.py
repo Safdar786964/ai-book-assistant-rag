@@ -14,6 +14,7 @@ from pathlib import Path
 from app import config
 from app.services.agentic_rag import run_agentic_rag
 from app.services.embeddings import MissingAPIKeyError
+from app.services.evaluator import EvalSampleInput, evaluate_with_ragas
 from app.services.pdf_loader import load_books_library
 from app.services.rag_pipeline import ask_books, ask_books_advanced
 from app.services.text_splitter import split_book_documents
@@ -72,7 +73,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--rebuild",
         action="store_true",
-        help="Rebuild ChromaDB from scratch (use with --sync).",
+        help="Rebuild ChromaDB from scratch (use with --sync or --ocr-all).",
+    )
+    parser.add_argument(
+        "--ocr-all",
+        action="store_true",
+        help="Run unlimited local Urdu/English OCR on all remaining scanned pages and rebuild index.",
+    )
+    parser.add_argument(
+        "--eval",
+        action="store_true",
+        help="Run multilingual Urdu & English evaluation checks against indexed books.",
+    )
+    parser.add_argument(
+        "--eval-ragas",
+        action="store_true",
+        help="Also compute LLM-based RAGAS metrics during --eval (uses Gemini API calls).",
     )
     parser.add_argument(
         "--ask",
@@ -109,12 +125,49 @@ def main(argv: list[str] | None = None) -> int:
     if args.inspect:
         return run_offline_check()
 
+    if args.ocr_all:
+        config.OCR_MAX_NEW_PAGES = -1
+        res = sync_library(rebuild=True)
+        print(res.status_message)
+        for fname, err in res.failed_books:
+            print(f"Failed [{fname}]: {err}", file=sys.stderr)
+        return 1 if (res.api_key_missing or res.failed_books) else 0
+
     if args.sync:
         res = sync_library(rebuild=args.rebuild)
         print(res.status_message)
         for fname, err in res.failed_books:
             print(f"Failed [{fname}]: {err}", file=sys.stderr)
         return 1 if (res.api_key_missing or res.failed_books) else 0
+
+    if args.eval:
+        eval_queries = [
+            "نور الہدیٰ کے مطابق مرشدِ کامل کی کیا پہچان ہے؟",
+            "مرشدِ کامل اور اسمِ اللہ ذات کی کیا اہمیت ہے؟",
+            "What does Noor ul Huda say about Murshid-e-Kamil and Ism-e-Allah Zaat?",
+            "What does Sultan Bahoo say about Faqr and spiritual poverty?",
+        ]
+        samples: list[EvalSampleInput] = []
+        try:
+            for q in eval_queries:
+                ans = run_agentic_rag(q, thread_id="cli-eval", save_to_memory=False)
+                samples.append(
+                    EvalSampleInput(
+                        question=q,
+                        answer=ans.answer,
+                        contexts=[p.content for p in ans.passages],
+                    )
+                )
+        except MissingAPIKeyError as exc:
+            print(f"Configuration needed: {exc}", file=sys.stderr)
+            return 1
+
+        summary = evaluate_with_ragas(samples, run_ragas=args.eval_ragas)
+        print(summary.note)
+        print("Offline metrics:", summary.local_scores)
+        if summary.ragas_scores:
+            print("RAGAS metrics:", summary.ragas_scores)
+        return 0
 
     if args.ask:
         try:

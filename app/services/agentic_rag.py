@@ -38,8 +38,10 @@ from app.services.rag_pipeline import (
 from app.services.retriever import (
     EmptyVectorStoreError,
     RetrievedPassage,
+    analyze_query,
     retrieve_advanced_passages,
 )
+from app.services.urdu_text import detect_text_language, normalize_urdu_for_search
 from app.services.vector_store import get_library_stats
 
 QuestionCategory = Literal[
@@ -77,6 +79,8 @@ class AgentState(TypedDict, total=False):
     max_iterations: int
     trace_steps: list[str]
     retrieval_score: float
+    query_language: str
+    detected_book: str | None
 
 
 @dataclass
@@ -97,6 +101,8 @@ class AgenticRAGResponse:
     coverage_note: str | None = None
     thread_id: str = "default"
     model_name: str = config.GEMINI_CHAT_MODEL
+    query_language: str = "en"
+    detected_book: str | None = None
 
 
 _GREETING_PATTERNS = re.compile(
@@ -207,17 +213,22 @@ def check_answer_groundedness(
         return False, "No supporting passages were retrieved."
 
     has_citation = bool(
-        re.search(r"\[[^\]]+page\s*\d+[^\]]*\]", text, re.IGNORECASE)
+        re.search(r"\[[^\]]*(page|صفحہ)\s*\d*[^\]]*\]", text, re.IGNORECASE)
         or any(p.book_name.lower() in lowered for p in passages if p.book_name)
         or bool(re.search(r"\bpage\s+\d+\b", text, re.IGNORECASE))
         or "صفحہ" in text
     )
 
-    # Check non-stopword lexical overlap between answer and retrieved passages (for English).
+    # Check lexical overlap in both English and normalized Urdu script.
     context_blob = " ".join(p.content.lower() for p in passages)
-    answer_words = set(re.findall(r"[a-zA-Z]{4,}", lowered))
-    overlap = {w for w in answer_words if w in context_blob}
-    overlap_ratio = len(overlap) / max(1, len(answer_words)) if answer_words else 1.0
+    context_urdu = normalize_urdu_for_search(context_blob)
+    en_words = set(re.findall(r"[a-zA-Z]{4,}", lowered))
+    ur_words = set(re.findall(r"[\u0600-\u06FF]{2,}", normalize_urdu_for_search(text)))
+    overlap_count = sum(1 for w in en_words if w in context_blob) + sum(
+        1 for w in ur_words if w in context_urdu
+    )
+    total_terms = len(en_words) + len(ur_words)
+    overlap_ratio = overlap_count / max(1, total_terms) if total_terms else 1.0
 
     if not has_citation and overlap_ratio < 0.18:
         return False, f"Answer lacks citations and has low context overlap ({overlap_ratio:.2f})."
@@ -306,6 +317,10 @@ def _pick_summary_target(
     if book_filter and book_filter != "All Books":
         return book_filter
 
+    qa = analyze_query(question)
+    if qa.requested_book:
+        return qa.requested_book
+
     stats = get_library_stats(
         books_dir=books_dir,
         chroma_db_dir=chroma_db_dir,
@@ -365,11 +380,21 @@ def run_agentic_rag(
     def classify_node(state: AgentState) -> dict[str, Any]:
         step = state.get("iteration", 0) + 1
         category = classify_question(state["question"], llm=llm, use_llm_fallback=False)
+        qa = analyze_query(
+            state["question"],
+            chroma_db_dir=chroma_db_dir,
+            collection_name=collection_name,
+        )
         traces = list(state.get("trace_steps", []))
-        traces.append(f"[{step}] Classified question as `{category}`")
+        book_note = f", requested_book=`{qa.requested_book}`" if qa.requested_book else ""
+        traces.append(
+            f"[{step}] Classified as `{category}` (query_lang=`{qa.language}`{book_note})"
+        )
         return {
             "classification": category,
             "effective_query": state["question"],
+            "query_language": qa.language,
+            "detected_book": qa.requested_book,
             "iteration": step,
             "trace_steps": traces,
         }
@@ -476,9 +501,12 @@ def run_agentic_rag(
             passages = []
 
         top_score = max((p.score for p in passages), default=0.0)
+        lang_summary = ", ".join(
+            sorted({str(p.metadata.get("book_language", p.metadata.get("page_language", "?"))) for p in passages})
+        ) or "none"
         traces.append(
             f"[{step}] Tool `book_search` retrieved {len(passages)} passage(s) "
-            f"(top score={top_score:.2f}, query='{query[:60]}')"
+            f"(top score={top_score:.2f}, langs=[{lang_summary}], query='{query[:60]}')"
         )
         return {
             "passages": [asdict(p) for p in passages],
@@ -527,8 +555,11 @@ def run_agentic_rag(
         )
         new_query = rw.rewritten_query
         if not rw.was_rewritten:
-            # Broader fallback query if LLM rewrite matched input.
-            new_query = f"{state['question']} Sultan Bahoo teachings"
+            q_lang = state.get("query_language") or detect_text_language(state["question"])
+            if q_lang == "ur" or _detect_urdu_script(state["question"]):
+                new_query = f"{state['question']} سلطان باہو تعلیمات مرشد کامل فقر"
+            else:
+                new_query = f"{state['question']} Sultan Bahoo teachings"
         traces.append(f"[{step}] Retrieval retry #{retries} with rewritten query '{new_query[:60]}'")
         return {
             "effective_query": new_query,
@@ -752,4 +783,6 @@ def run_agentic_rag(
         coverage_note=final_state.get("coverage_note"),
         thread_id=thread_id,
         model_name=getattr(llm, "model", config.GEMINI_CHAT_MODEL) if llm else config.GEMINI_CHAT_MODEL,
+        query_language=str(final_state.get("query_language", "en")),
+        detected_book=final_state.get("detected_book"),
     )

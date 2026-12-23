@@ -1,11 +1,8 @@
 """Persistent ChromaDB vector store and incremental book index manager.
 
 Stores vectors inside `data/chroma_db/` using `langchain_chroma.Chroma` and tracks
-indexed book hashes in `data/chroma_db/index_manifest.json` so:
-  - Unchanged PDFs are never re-embedded on restart.
-  - Newly added, modified, and removed PDFs are detected automatically.
-  - Exact duplicate PDFs (identical SHA-256) are skipped to avoid duplicate chunks.
-  - Missing Gemini API keys surface cleanly without crashing the app.
+indexed book hashes, languages, quality scores, and active embedding model inside
+`data/chroma_db/index_manifest.json`.
 """
 
 from __future__ import annotations
@@ -24,7 +21,11 @@ from langchain_core.documents import Document
 from langchain_core.embeddings import Embeddings
 
 from app import config
-from app.services.embeddings import MissingAPIKeyError, get_embeddings_model
+from app.services.embeddings import (
+    MissingAPIKeyError,
+    get_active_embedding_spec,
+    get_embeddings_model,
+)
 from app.services.pdf_loader import BookLoadResult, discover_pdf_files, load_single_pdf
 from app.services.text_splitter import split_book_documents
 from app.utils.helpers import mask_secrets, normalize_book_title, relative_posix, sha256_file
@@ -46,6 +47,7 @@ class SyncResult:
     pending_books: list[str] = field(default_factory=list)
     total_chunks: int = 0
     total_pages: int = 0
+    rebuilt_for_model_change: bool = False
     api_key_missing: bool = False
     status_message: str = ""
 
@@ -64,20 +66,24 @@ class LibraryStats:
     books: list[dict[str, Any]]
     api_key_configured: bool
     has_unindexed_changes: bool
+    embed_backend: str = config.EMBEDDING_BACKEND
+    embed_model: str = config.LOCAL_EMBED_MODEL
+    embedding_model_changed: bool = False
 
 
 def load_manifest(manifest_path: Path | None = None) -> dict[str, Any]:
     """Load `index_manifest.json` if present, else return an empty manifest structure."""
     path = Path(manifest_path or config.INDEX_MANIFEST_PATH)
+    backend, model = get_active_embedding_spec()
     if not path.exists():
-        return {"version": 1, "embed_model": config.GEMINI_EMBED_MODEL, "books": {}}
+        return {"version": 2, "embed_backend": backend, "embed_model": model, "books": {}}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(data, dict) and isinstance(data.get("books"), dict):
             return data
     except (OSError, json.JSONDecodeError):
         pass
-    return {"version": 1, "embed_model": config.GEMINI_EMBED_MODEL, "books": {}}
+    return {"version": 2, "embed_backend": backend, "embed_model": model, "books": {}}
 
 
 def save_manifest(manifest: dict[str, Any], manifest_path: Path | None = None) -> None:
@@ -110,7 +116,7 @@ def _delete_ids_from_chroma(
     chroma_db_dir: Path,
     collection_name: str,
 ) -> None:
-    """Delete chunk IDs directly via ChromaDB client without requiring an API key."""
+    """Delete chunk IDs directly via ChromaDB client without requiring an embedding call."""
     if not chunk_ids or not chroma_db_dir.exists():
         return
     client = chromadb.PersistentClient(path=str(chroma_db_dir))
@@ -169,14 +175,29 @@ def _count_chroma_chunks(chroma_db_dir: Path, collection_name: str) -> int:
 def clear_vector_store(
     chroma_db_dir: Path | None = None,
     manifest_path: Path | None = None,
+    collection_name: str | None = None,
 ) -> None:
     """Remove persisted ChromaDB files and manifest for a clean rebuild."""
     target_dir = Path(chroma_db_dir or config.CHROMA_DB_DIR)
     target_manifest = Path(manifest_path or config.INDEX_MANIFEST_PATH)
+    target_collection = collection_name or config.CHROMA_COLLECTION_NAME
     if target_manifest.exists():
         target_manifest.unlink()
     if target_dir.exists():
-        shutil.rmtree(target_dir)
+        try:
+            client = chromadb.PersistentClient(path=str(target_dir))
+            for col in client.list_collections():
+                col_name = getattr(col, "name", str(col))
+                if col_name == target_collection or True:
+                    client.delete_collection(name=col_name)
+        except Exception:
+            pass
+        try:
+            shutil.rmtree(target_dir)
+        except PermissionError:
+            # On Windows, open HNSW handles inside the same process may prevent rmtree;
+            # collections were already deleted via ChromaDB client above.
+            pass
 
 
 def _scan_disk_files(books_dir: Path) -> tuple[dict[str, dict[str, Any]], list[tuple[str, str]]]:
@@ -206,19 +227,34 @@ def _scan_disk_files(books_dir: Path) -> tuple[dict[str, dict[str, Any]], list[t
     return canonical, duplicates
 
 
+def _manifest_model_mismatch(manifest: dict[str, Any], active_backend: str, active_model: str) -> bool:
+    books = manifest.get("books") or {}
+    if not books:
+        return False
+    prev_model = manifest.get("embed_model")
+    prev_backend = manifest.get("embed_backend")
+    if prev_model and prev_model != active_model:
+        return True
+    if prev_backend and prev_backend != active_backend:
+        return True
+    return False
+
+
 def get_library_stats(
     books_dir: Path | None = None,
     chroma_db_dir: Path | None = None,
     collection_name: str | None = None,
     manifest_path: Path | None = None,
 ) -> LibraryStats:
-    """Return library metrics and per-book status without making any Gemini API calls."""
+    """Return library metrics and per-book status without making any API calls."""
     target_books = Path(books_dir or config.BOOKS_DIR)
     target_chroma = Path(chroma_db_dir or config.CHROMA_DB_DIR)
     target_collection = collection_name or config.CHROMA_COLLECTION_NAME
     target_manifest = Path(manifest_path or (target_chroma / "index_manifest.json"))
 
+    active_backend, active_model = get_active_embedding_spec()
     manifest = load_manifest(target_manifest)
+    model_changed = _manifest_model_mismatch(manifest, active_backend, active_model)
     manifest_books: dict[str, dict[str, Any]] = manifest.get("books", {})
 
     canonical_disk, duplicates = _scan_disk_files(target_books)
@@ -242,6 +278,9 @@ def get_library_stats(
                     "source": source,
                     "pages": pages,
                     "chunks": int(entry.get("chunk_count", 0)),
+                    "book_language": entry.get("book_language", "unknown"),
+                    "quality_score": entry.get("avg_quality_score", 0.0),
+                    "extraction_method": entry.get("extraction_method", "pypdf"),
                     "status": "Partial OCR" if entry.get("status") == "partial_ocr" else "Indexed",
                     "warning": entry.get("warning", ""),
                     "size_bytes": info["size_bytes"],
@@ -260,8 +299,11 @@ def get_library_stats(
                     "source": source,
                     "pages": pages,
                     "chunks": int(entry.get("chunk_count", 0)),
+                    "book_language": entry.get("book_language", "unknown"),
+                    "quality_score": entry.get("avg_quality_score", 0.0),
+                    "extraction_method": entry.get("extraction_method", "pypdf"),
                     "status": "Partial Index",
-                    "warning": entry.get("warning", "Sync paused due to rate limit; click Sync to resume."),
+                    "warning": entry.get("warning", "Click Sync to finish indexing."),
                     "size_bytes": info["size_bytes"],
                     "indexed_at": entry.get("indexed_at", ""),
                 }
@@ -274,6 +316,9 @@ def get_library_stats(
                     "source": source,
                     "pages": int(entry.get("total_pages", 0)),
                     "chunks": 0,
+                    "book_language": entry.get("book_language", "unknown"),
+                    "quality_score": entry.get("avg_quality_score", 0.0),
+                    "extraction_method": entry.get("extraction_method", "none"),
                     "status": "OCR Required" if entry.get("status") == "ocr_required" else "Failed",
                     "warning": entry.get("warning", ""),
                     "size_bytes": info["size_bytes"],
@@ -289,6 +334,9 @@ def get_library_stats(
                     "source": source,
                     "pages": 0,
                     "chunks": 0,
+                    "book_language": "-",
+                    "quality_score": 0.0,
+                    "extraction_method": "-",
                     "status": "Modified (Pending)" if entry else "Pending Index",
                     "warning": "",
                     "size_bytes": info["size_bytes"],
@@ -304,6 +352,9 @@ def get_library_stats(
                 "source": source,
                 "pages": 0,
                 "chunks": 0,
+                "book_language": "-",
+                "quality_score": 0.0,
+                "extraction_method": "-",
                 "status": "Duplicate (Skipped)",
                 "warning": f"Identical content to {orig_name}",
                 "size_bytes": 0,
@@ -317,7 +368,7 @@ def get_library_stats(
         total_chunks = sum(
             int(b.get("chunk_count", 0))
             for b in manifest_books.values()
-            if b.get("status") in {"indexed", "partial_ocr"}
+            if b.get("status") in {"indexed", "partial_ocr", "partial_index"}
         )
 
     return LibraryStats(
@@ -330,7 +381,10 @@ def get_library_stats(
         total_chunks=total_chunks,
         books=rows,
         api_key_configured=config.is_api_key_configured(),
-        has_unindexed_changes=(pending_count > 0 or removed_count > 0),
+        has_unindexed_changes=(pending_count > 0 or removed_count > 0 or model_changed),
+        embed_backend=active_backend,
+        embed_model=active_model,
+        embedding_model_changed=model_changed,
     )
 
 
@@ -341,32 +395,41 @@ def sync_library(
     chunk_size: int | None = None,
     chunk_overlap: int | None = None,
     rebuild: bool = False,
+    enable_ocr: bool | None = None,
+    ocr_max_pages: int | None = None,
     embeddings: Embeddings | None = None,
     batch_size: int = 50,
 ) -> SyncResult:
     """Synchronize `books/` with persistent ChromaDB (`data/chroma_db/`).
 
-    Detects newly added, modified, removed, and duplicate PDFs. Never re-embeds
-    unchanged books unless `rebuild=True`.
+    Automatically rebuilds when `rebuild=True` or when the configured embedding model
+    differs from the model used to build the existing ChromaDB collection.
     """
     target_books = Path(books_dir or config.BOOKS_DIR)
     target_chroma = Path(chroma_db_dir or config.CHROMA_DB_DIR)
     target_collection = collection_name or config.CHROMA_COLLECTION_NAME
     manifest_path = target_chroma / "index_manifest.json"
 
-    if rebuild:
+    active_backend, active_model = get_active_embedding_spec()
+    existing_manifest = load_manifest(manifest_path)
+    model_changed = _manifest_model_mismatch(existing_manifest, active_backend, active_model)
+
+    if rebuild or (model_changed and embeddings is None):
         clear_vector_store(target_chroma, manifest_path)
 
     manifest = load_manifest(manifest_path)
+    manifest["embed_backend"] = active_backend
+    manifest["embed_model"] = getattr(embeddings, "model_name", active_model) if embeddings else active_model
     manifest_books: dict[str, dict[str, Any]] = manifest.setdefault("books", {})
 
     canonical_disk, duplicates = _scan_disk_files(target_books)
     result = SyncResult(
         discovered_books=len(canonical_disk) + len(duplicates),
         duplicate_books=[f"{Path(src).name} (duplicate of {orig})" for src, orig in duplicates],
+        rebuilt_for_model_change=bool(model_changed and not rebuild and embeddings is None),
     )
 
-    # 1. Remove deleted books from ChromaDB and manifest (works offline without API key).
+    # 1. Remove deleted books from ChromaDB and manifest.
     removed_sources = [src for src in list(manifest_books.keys()) if src not in canonical_disk]
     for src in removed_sources:
         entry = manifest_books.pop(src)
@@ -384,26 +447,34 @@ def sync_library(
             not rebuild
             and existing
             and existing.get("file_hash") == info["file_hash"]
-            and existing.get("status") in {"indexed", "partial_ocr", "ocr_required"}
+            and existing.get("status") in {"indexed", "partial_ocr"}
         ):
-            if existing.get("status") == "ocr_required":
-                result.ocr_required_books.append(info["file_name"])
-            else:
-                result.skipped_unchanged.append(info["file_name"])
+            result.skipped_unchanged.append(info["file_name"])
             continue
-        is_update = existing is not None
+        if (
+            not rebuild
+            and existing
+            and existing.get("file_hash") == info["file_hash"]
+            and existing.get("status") == "ocr_required"
+            and not (config.ENABLE_LOCAL_OCR if enable_ocr is None else enable_ocr)
+        ):
+            result.ocr_required_books.append(info["file_name"])
+            continue
+        is_update = existing is not None and existing.get("file_hash") != info["file_hash"]
         to_process.append((source, info, is_update))
 
     if not to_process:
         result.indexed_books = sum(
-            1 for b in manifest_books.values() if b.get("status") in {"indexed", "partial_ocr"}
+            1
+            for b in manifest_books.values()
+            if b.get("status") in {"indexed", "partial_ocr", "partial_index"}
         )
         result.total_chunks = _count_chroma_chunks(target_chroma, target_collection)
         result.total_pages = sum(int(b.get("total_pages", 0)) for b in manifest_books.values())
         result.status_message = "Vector database is already up to date."
         return result
 
-    # 3. Verify embedding provider before embedding any new/modified PDFs.
+    # 3. Prepare embedding function & Chroma vector store.
     try:
         resolved_embeddings = embeddings or get_embeddings_model()
         vector_store = get_chroma_vector_store(
@@ -415,22 +486,26 @@ def sync_library(
         result.api_key_missing = True
         result.pending_books = [info["file_name"] for _, info, _ in to_process]
         result.indexed_books = sum(
-            1 for b in manifest_books.values() if b.get("status") in {"indexed", "partial_ocr"}
+            1
+            for b in manifest_books.values()
+            if b.get("status") in {"indexed", "partial_ocr", "partial_index"}
         )
         result.total_chunks = _count_chroma_chunks(target_chroma, target_collection)
         result.total_pages = sum(int(b.get("total_pages", 0)) for b in manifest_books.values())
         result.status_message = str(exc)
         return result
 
-    # 4. Extract, chunk, and embed each new or modified book.
+    # 4. Extract, normalize, OCR if needed, chunk, and embed each book.
     for source, info, is_update in to_process:
         load_res: BookLoadResult = load_single_pdf(
             info["path"],
             books_dir=target_books,
             file_hash=info["file_hash"],
+            enable_ocr=enable_ocr,
+            ocr_max_pages=ocr_max_pages,
         )
 
-        if is_update:
+        if is_update and source in manifest_books:
             old_ids = manifest_books[source].get("chunk_ids") or []
             _delete_ids_from_chroma(old_ids, target_chroma, target_collection)
 
@@ -444,6 +519,10 @@ def sync_library(
                 "file_hash": load_res.file_hash,
                 "total_pages": load_res.total_pages,
                 "scanned_pages": load_res.scanned_pages,
+                "book_language": load_res.book_language,
+                "avg_quality_score": load_res.avg_quality_score,
+                "extraction_method": load_res.extraction_method,
+                "pdf_type": load_res.pdf_type,
                 "chunk_count": 0,
                 "chunk_ids": [],
                 "status": "ocr_required",
@@ -461,6 +540,10 @@ def sync_library(
                 "file_hash": load_res.file_hash,
                 "total_pages": load_res.total_pages,
                 "scanned_pages": [],
+                "book_language": load_res.book_language,
+                "avg_quality_score": 0.0,
+                "extraction_method": load_res.extraction_method,
+                "pdf_type": load_res.pdf_type,
                 "chunk_count": 0,
                 "chunk_ids": [],
                 "status": "failed",
@@ -478,7 +561,6 @@ def sync_library(
         chunks: list[Document] = split_res.chunks
         chunk_ids = [str(c.metadata["chunk_id"]) for c in chunks]
 
-        # Skip chunks already stored in ChromaDB so interrupted syncs resume cleanly.
         existing_ids = _get_existing_chroma_ids(target_chroma, target_collection)
         pending_pairs = [
             (doc, cid) for doc, cid in zip(chunks, chunk_ids) if cid not in existing_ids
@@ -496,12 +578,15 @@ def sync_library(
             err_msg = mask_secrets(str(exc))
             if "429" in err_msg or "RESOURCE_EXHAUSTED" in err_msg:
                 err_msg = (
-                    "Gemini embedding quota/rate limit reached (429 RESOURCE_EXHAUSTED). "
-                    "Already-embedded batches are saved; wait briefly or check your "
-                    "Google AI Studio quota, then click Sync again to resume."
+                    "Embedding quota/rate limit reached (429 RESOURCE_EXHAUSTED). "
+                    "Already-embedded batches are saved; click Sync again to resume."
                 )
             if embedded_so_far > 0:
-                saved_ids = [cid for cid in chunk_ids if cid in _get_existing_chroma_ids(target_chroma, target_collection)]
+                saved_ids = [
+                    cid
+                    for cid in chunk_ids
+                    if cid in _get_existing_chroma_ids(target_chroma, target_collection)
+                ]
                 manifest_books[source] = {
                     "book_name": load_res.book_name,
                     "file_name": load_res.file_name,
@@ -509,6 +594,10 @@ def sync_library(
                     "total_pages": load_res.total_pages,
                     "extracted_pages": load_res.extracted_pages,
                     "scanned_pages": load_res.scanned_pages,
+                    "book_language": load_res.book_language,
+                    "avg_quality_score": load_res.avg_quality_score,
+                    "extraction_method": load_res.extraction_method,
+                    "pdf_type": load_res.pdf_type,
                     "chunk_count": len(saved_ids),
                     "chunk_ids": saved_ids,
                     "status": "partial_index",
@@ -526,6 +615,10 @@ def sync_library(
             "total_pages": load_res.total_pages,
             "extracted_pages": load_res.extracted_pages,
             "scanned_pages": load_res.scanned_pages,
+            "book_language": load_res.book_language,
+            "avg_quality_score": load_res.avg_quality_score,
+            "extraction_method": load_res.extraction_method,
+            "pdf_type": load_res.pdf_type,
             "chunk_count": len(chunks),
             "chunk_ids": chunk_ids,
             "status": "partial_ocr" if load_res.status == "partial_ocr" else "indexed",
@@ -539,6 +632,11 @@ def sync_library(
         else:
             result.added_books.append(load_res.file_name)
 
+    # Clear BM25 cache so subsequent searches pick up new/updated chunks immediately.
+    from app.services.bm25_retriever import invalidate_bm25_cache
+
+    invalidate_bm25_cache()
+
     result.indexed_books = sum(
         1
         for b in manifest_books.values()
@@ -546,8 +644,9 @@ def sync_library(
     )
     result.total_chunks = _count_chroma_chunks(target_chroma, target_collection)
     result.total_pages = sum(int(b.get("total_pages", 0)) for b in manifest_books.values())
+    prefix = "Rebuilt vector database for new embedding model. " if result.rebuilt_for_model_change else ""
     result.status_message = (
-        f"Sync complete: {len(result.added_books)} added, {len(result.updated_books)} updated, "
+        f"{prefix}Sync complete: {len(result.added_books)} added, {len(result.updated_books)} updated, "
         f"{len(result.removed_books)} removed, {len(result.skipped_unchanged)} unchanged."
     )
     return result

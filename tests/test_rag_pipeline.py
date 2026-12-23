@@ -61,10 +61,11 @@ def _write_text_pdf(path: Path, text: str) -> None:
 def test_missing_or_placeholder_api_key_handled_gracefully(monkeypatch, tmp_path: Path):
     monkeypatch.setenv("GOOGLE_API_KEY", config.API_KEY_PLACEHOLDER)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setattr(config, "EMBEDDING_BACKEND", "gemini")
 
     assert config.is_api_key_configured() is False
     with pytest.raises(MissingAPIKeyError):
-        get_embeddings_model()
+        get_embeddings_model(backend="gemini")
     with pytest.raises(MissingAPIKeyError):
         get_chat_model()
 
