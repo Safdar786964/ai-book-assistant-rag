@@ -2,6 +2,7 @@
 books/*.pdf
 data/articles/
 data/chroma_db/
+data/conversations.db
 __pycache__/
 *.py[cod]
 .pytest_cache/

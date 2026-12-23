@@ -1,9 +1,10 @@
-"""Sultan Bahoo Books Assistant – Bilingual RAG Web Interface (Streamlit)."""
+"""Books Assistant RAG System – Stage 2 (Advanced) & Stage 5 (Agentic) Streamlit UI."""
 
 from __future__ import annotations
 
 import sys
 from pathlib import Path
+from typing import Any
 
 import pandas as pd
 import streamlit as st
@@ -14,9 +15,12 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 from app import config
+from app.services.agentic_rag import AgenticRAGResponse, run_agentic_rag
 from app.services.embeddings import MissingAPIKeyError
+from app.services.evaluator import EvalSampleInput, EvaluationSummary, evaluate_with_ragas
+from app.services.memory import SQLiteConversationMemory
 from app.services.pdf_loader import load_books_library
-from app.services.rag_pipeline import RAGResponse, ask_books, summarize_book
+from app.services.rag_pipeline import RAGResponse, ask_books, ask_books_advanced, summarize_book
 from app.services.retriever import EmptyVectorStoreError, RetrievedPassage
 from app.services.text_splitter import split_book_documents
 from app.services.vector_store import SyncResult, get_library_stats, sync_library
@@ -32,18 +36,29 @@ st.set_page_config(
 SUGGESTED_QUESTIONS: dict[str, str] = {
     ":material/auto_stories: Teachings on Faqr (EN)": "What does Sultan Bahoo say about Faqr and a Faqeer?",
     ":material/translate: فقر اور فقیر (اردو)": "سلطان باہو کے نزدیک فقر اور فقیر کی کیا اہمیت ہے؟",
-    ":material/school: Murshid & Mureed (EN)": "What is the relationship between a Murshid and a Mureed or Talib?",
+    ":material/search: Find Tawajjah passages": "Find passages mentioning Tawajjah and Arif",
     ":material/translate: ذکر اور فکر (اردو)": "سلطان باہو کے ابیات میں ذکر اور فکر کا کیا کردار بیان کیا گیا ہے؟",
     ":material/translate: عشق اور ایمان (اردو)": "عشق اور ایمان کے بارے میں سلطان باہو نے اپنے ابیات میں کیا فرمایا ہے؟",
 }
 
 
-def _init_session_state() -> None:
-    st.session_state.setdefault("messages", [])
+def _get_memory() -> SQLiteConversationMemory:
+    return SQLiteConversationMemory(config.CONVERSATIONS_DB_PATH)
+
+
+def _init_session_state(memory: SQLiteConversationMemory) -> None:
+    threads = memory.list_threads()
+    if not threads:
+        default_tid = memory.create_thread(title="Default Session", thread_id="default")
+    else:
+        default_tid = threads[0]["thread_id"]
+
+    st.session_state.setdefault("active_thread_id", default_tid)
     st.session_state.setdefault("last_sync", None)
     st.session_state.setdefault("offline_inspection", None)
     st.session_state.setdefault("detail_followup_prompt", None)
     st.session_state.setdefault("summary_result", None)
+    st.session_state.setdefault("eval_result", None)
 
 
 def _render_sources(passages: list[RetrievedPassage], expanded: bool = False) -> None:
@@ -59,9 +74,16 @@ def _render_sources(passages: list[RetrievedPassage], expanded: bool = False) ->
                 header_row = st.container(horizontal=True, horizontal_alignment="distribute")
                 with header_row:
                     st.markdown(f"**[{idx}] {passage.book_name}**")
+                    methods = passage.metadata.get("retrieval_methods") or (
+                        [passage.metadata["retrieval_method"]]
+                        if passage.metadata.get("retrieval_method")
+                        else []
+                    )
+                    method_label = "+".join(methods) if methods else "vector"
                     st.markdown(
                         f":blue-badge[Page {passage.page_number}] "
-                        f":green-badge[Score {passage.score:.2f}]"
+                        f":green-badge[Score {passage.score:.2f}] "
+                        f":gray-badge[{method_label}]"
                     )
                 excerpt = passage.content.strip()
                 if len(excerpt) > 650:
@@ -70,14 +92,52 @@ def _render_sources(passages: list[RetrievedPassage], expanded: bool = False) ->
                 st.caption(f"Source file: `{passage.source or passage.file_name}`")
 
 
+def _render_agent_trace(msg: dict[str, Any]) -> None:
+    trace_steps = msg.get("trace_steps") or []
+    effective_query = msg.get("effective_query")
+    classification = msg.get("classification")
+    tool_used = msg.get("tool_used")
+    groundedness_ok = msg.get("groundedness_ok")
+
+    if not trace_steps and not effective_query:
+        return
+
+    with st.expander(
+        "Agent reasoning & retrieval trace",
+        expanded=False,
+        icon=":material/account_tree:",
+    ):
+        badges: list[str] = []
+        if classification:
+            badges.append(f":blue-badge[Intent: {classification}]")
+        if tool_used:
+            badges.append(f":green-badge[Tool: {tool_used}]")
+        if groundedness_ok is not None:
+            color = "green" if groundedness_ok else "orange"
+            label = "Grounded" if groundedness_ok else "Needs review"
+            badges.append(f":{color}-badge[{label}]")
+        if badges:
+            st.markdown(" ".join(badges))
+        if effective_query and effective_query != msg.get("question"):
+            st.caption(f"Rewritten search query: `{effective_query}`")
+        for line in trace_steps:
+            st.caption(line)
+
+
 def _handle_question(
     prompt: str,
+    memory: SQLiteConversationMemory,
+    thread_id: str,
+    rag_mode: str,
     k: int,
     book_filter: str,
     detail_level: str,
-    response_language: str = "Auto",
+    response_language: str,
+    use_hybrid: bool,
+    use_reranker: bool,
+    use_query_rewrite: bool,
+    max_iterations: int,
 ) -> None:
-    st.session_state.messages.append({"role": "user", "content": prompt})
     with st.chat_message("user"):
         st.write(prompt)
 
@@ -85,39 +145,102 @@ def _handle_question(
     if lang_key not in ("auto", "english", "urdu"):
         lang_key = "auto"
 
+    detail_key = "detailed" if detail_level == "Detailed" else "concise"
+    scope = None if book_filter == "All Books" else book_filter
+    prior_history = memory.get_messages(thread_id)
+
     with st.chat_message("assistant", avatar=":material/menu_book:"):
         try:
-            with st.spinner("Searching your books and crafting a grounded response..."):
-                response: RAGResponse = ask_books(
-                    question=prompt,
-                    k=k,
-                    book_filter=None if book_filter == "All Books" else book_filter,
-                    detail_level="detailed" if detail_level == "Detailed" else "concise",
-                    response_language=lang_key,  # type: ignore[arg-type]
-                )
-            st.write(response.answer)
-            _render_sources(response.passages, expanded=False)
-            st.session_state.messages.append(
-                {
-                    "role": "assistant",
-                    "content": response.answer,
-                    "passages": response.passages,
-                    "question": prompt,
-                    "detail_level": detail_level,
-                }
-            )
+            with st.spinner("Retrieving context and crafting grounded response..."):
+                if rag_mode == "Agentic":
+                    agent_res: AgenticRAGResponse = run_agentic_rag(
+                        question=prompt,
+                        thread_id=thread_id,
+                        k=k,
+                        book_filter=scope,
+                        detail_level=detail_key,  # type: ignore[arg-type]
+                        response_language=lang_key,  # type: ignore[arg-type]
+                        use_hybrid=use_hybrid,
+                        use_reranker=use_reranker,
+                        max_iterations=max_iterations,
+                        conversations_db_path=config.CONVERSATIONS_DB_PATH,
+                        save_to_memory=True,
+                    )
+                    answer_text = agent_res.answer
+                    passages = agent_res.passages
+                    meta: dict[str, Any] = {
+                        "question": prompt,
+                        "detail_level": detail_level,
+                        "classification": agent_res.classification,
+                        "tool_used": agent_res.tool_used,
+                        "groundedness_ok": agent_res.groundedness_ok,
+                        "trace_steps": agent_res.trace_steps,
+                        "effective_query": agent_res.effective_query,
+                    }
+                else:
+                    if rag_mode == "Advanced":
+                        rag_res: RAGResponse = ask_books_advanced(
+                            question=prompt,
+                            k=k,
+                            book_filter=scope,
+                            detail_level=detail_key,  # type: ignore[arg-type]
+                            response_language=lang_key,  # type: ignore[arg-type]
+                            use_hybrid=use_hybrid,
+                            use_reranker=use_reranker,
+                            use_query_rewrite=use_query_rewrite,
+                            chat_history=prior_history,
+                        )
+                        traces = [
+                            f"[1] Query rewrite: {'applied' if rag_res.query_rewritten else 'kept original'}",
+                            f"[2] Hybrid BM25+Vector RRF: {'yes' if rag_res.used_hybrid else 'no'}",
+                            f"[3] CrossEncoder reranker: {rag_res.reranker_note}",
+                        ]
+                    else:
+                        rag_res = ask_books(
+                            question=prompt,
+                            k=k,
+                            book_filter=scope,
+                            detail_level=detail_key,  # type: ignore[arg-type]
+                            response_language=lang_key,  # type: ignore[arg-type]
+                            chat_history=prior_history,
+                        )
+                        traces = []
+
+                    answer_text = rag_res.answer
+                    passages = rag_res.passages
+                    meta = {
+                        "question": prompt,
+                        "detail_level": detail_level,
+                        "effective_query": rag_res.effective_query,
+                        "trace_steps": traces,
+                    }
+                    memory.append_message(thread_id=thread_id, role="user", content=prompt)
+                    memory.append_message(
+                        thread_id=thread_id,
+                        role="assistant",
+                        content=answer_text,
+                        passages=passages,
+                        metadata=meta,
+                    )
+
+            st.write(answer_text)
+            _render_agent_trace(meta)
+            _render_sources(passages, expanded=False)
         except MissingAPIKeyError as exc:
             msg = str(exc)
             st.warning(msg, icon=":material/key:")
-            st.session_state.messages.append({"role": "assistant", "content": msg, "passages": []})
+            memory.append_message(thread_id=thread_id, role="user", content=prompt)
+            memory.append_message(thread_id=thread_id, role="assistant", content=msg)
         except EmptyVectorStoreError as exc:
             msg = str(exc)
             st.info(msg, icon=":material/database:")
-            st.session_state.messages.append({"role": "assistant", "content": msg, "passages": []})
+            memory.append_message(thread_id=thread_id, role="user", content=prompt)
+            memory.append_message(thread_id=thread_id, role="assistant", content=msg)
         except Exception as exc:
             msg = f"Unable to generate answer: {mask_secrets(str(exc))}"
             st.error(msg, icon=":material/error:")
-            st.session_state.messages.append({"role": "assistant", "content": msg, "passages": []})
+            memory.append_message(thread_id=thread_id, role="user", content=prompt)
+            memory.append_message(thread_id=thread_id, role="assistant", content=msg)
 
 
 def _run_sync(rebuild: bool = False, chunk_size: int | None = None, chunk_overlap: int | None = None) -> None:
@@ -141,14 +264,15 @@ def _run_sync(rebuild: bool = False, chunk_size: int | None = None, chunk_overla
 
 
 def main() -> None:
-    _init_session_state()
+    memory = _get_memory()
+    _init_session_state(memory)
 
     stats = get_library_stats()
     indexed_book_names = sorted(
         {
             row["book_name"]
             for row in stats.books
-            if row["status"] in {"Indexed", "Partial OCR"}
+            if row["status"] in {"Indexed", "Partial OCR", "Partial Index"}
         }
     )
     book_options = ["All Books", *indexed_book_names]
@@ -177,7 +301,43 @@ def main() -> None:
             else:
                 st.caption("Sync books to build your searchable index")
 
+        # Conversation Memory (SQLite)
+        st.subheader("Conversations (SQLite)")
+        threads = memory.list_threads()
+        thread_labels = {
+            t["thread_id"]: f"{t['title']} ({t['message_count']} msgs)"
+            for t in threads
+        }
+        thread_ids = list(thread_labels.keys())
+        if st.session_state.active_thread_id not in thread_ids and thread_ids:
+            st.session_state.active_thread_id = thread_ids[0]
+
+        conv_cols = st.columns([3, 2])
+        with conv_cols[0]:
+            selected_tid = st.selectbox(
+                "Active thread",
+                options=thread_ids,
+                format_func=lambda tid: thread_labels.get(tid, tid),
+                key="active_thread_id",
+                label_visibility="collapsed",
+            )
+        with conv_cols[1]:
+            if st.button("New", icon=":material/add_comment:", width="stretch"):
+                new_tid = memory.create_thread(title="New Chat")
+                st.session_state.active_thread_id = new_tid
+                st.rerun()
+
         st.subheader("Search & answer settings")
+        rag_mode = st.segmented_control(
+            "RAG pipeline mode",
+            options=["Agentic", "Advanced", "Standard"],
+            default="Agentic",
+            key="rag_pipeline_mode",
+            help="Agentic (LangGraph router + tools + memory), Advanced (BM25+Vector RRF + rerank), Standard (vector only).",
+        )
+        if not rag_mode:
+            rag_mode = "Agentic"
+
         selected_book = st.selectbox(
             "Search scope",
             options=book_options,
@@ -209,6 +369,27 @@ def main() -> None:
             value=config.DEFAULT_TOP_K,
             key="top_k_slider",
         )
+
+        with st.expander("Advanced & agent settings", icon=":material/psychology:"):
+            use_hybrid = st.toggle(
+                "Hybrid search (BM25 + Vector RRF)",
+                value=config.ENABLE_HYBRID_SEARCH,
+            )
+            use_reranker = st.toggle(
+                "Local CrossEncoder reranking",
+                value=config.ENABLE_RERANKER,
+            )
+            use_query_rewrite = st.toggle(
+                "LLM query rewriting",
+                value=False,
+                help="Uses an extra Gemini call to rewrite follow-ups; keep off on tight free-tier quotas.",
+            )
+            max_iterations = st.slider(
+                "Max agent iterations",
+                min_value=4,
+                max_value=15,
+                value=config.AGENT_MAX_ITERATIONS,
+            )
 
         with st.expander("Chunking settings", icon=":material/tune:"):
             chunk_size = st.number_input(
@@ -244,7 +425,8 @@ def main() -> None:
             st.title(config.APP_TITLE)
             st.markdown(
                 f":blue-badge[:material/auto_awesome: {config.GEMINI_CHAT_MODEL}] "
-                ":green-badge[:material/translate: English & Urdu]"
+                ":green-badge[:material/translate: English & Urdu] "
+                f":orange-badge[:material/account_tree: {rag_mode} RAG]"
             )
         st.caption(config.APP_SUBTITLE)
 
@@ -286,13 +468,16 @@ def main() -> None:
     # -----------------------------------------------------------------------
     # Main Tabs
     # -----------------------------------------------------------------------
-    tab_chat, tab_library, tab_summary = st.tabs(
+    tab_chat, tab_library, tab_summary, tab_eval = st.tabs(
         [
             ":material/chat: Chat with books",
             ":material/library_books: Book library & upload",
             ":material/summarize: Book summarizer",
+            ":material/analytics: Evaluation (RAGAS)",
         ]
     )
+
+    active_messages = memory.get_messages(selected_tid)
 
     with tab_chat:
         with st.container(border=True):
@@ -302,19 +487,19 @@ def main() -> None:
                     f":blue-badge[:material/book: {selected_book}] "
                     f":green-badge[:material/translate: {answer_language}] "
                     f":orange-badge[:material/short_text: {detail_mode}] "
-                    f":gray-badge[Top-{top_k}]"
+                    f":gray-badge[{rag_mode} | Top-{top_k}]"
                 )
                 if st.button("Clear chat", icon=":material/delete_sweep:"):
-                    st.session_state.messages = []
+                    memory.clear_thread_messages(selected_tid)
                     st.session_state.detail_followup_prompt = None
                     st.rerun()
 
-        if not st.session_state.messages:
+        if not active_messages:
             with st.container(border=True):
                 st.subheader("Ask your books in English or Urdu")
                 st.caption(
-                    "Answers are strictly grounded in retrieved passages with page numbers and expandable quotes. "
-                    "Select a starter prompt below or type your own question:"
+                    "Powered by Hybrid BM25 + ChromaDB RRF search, local CrossEncoder reranking, "
+                    "LangGraph agentic routing, and persistent SQLite conversation memory."
                 )
                 selected_pill = st.pills(
                     "Suggested questions",
@@ -324,17 +509,26 @@ def main() -> None:
                 if selected_pill:
                     _handle_question(
                         SUGGESTED_QUESTIONS[selected_pill],
+                        memory=memory,
+                        thread_id=selected_tid,
+                        rag_mode=rag_mode,
                         k=top_k,
                         book_filter=selected_book,
                         detail_level=detail_mode,
                         response_language=answer_language,
+                        use_hybrid=use_hybrid,
+                        use_reranker=use_reranker,
+                        use_query_rewrite=use_query_rewrite,
+                        max_iterations=max_iterations,
                     )
                     st.rerun()
 
-        for idx, msg in enumerate(st.session_state.messages):
+        for idx, msg in enumerate(active_messages):
             avatar = ":material/menu_book:" if msg["role"] == "assistant" else None
             with st.chat_message(msg["role"], avatar=avatar):
                 st.write(msg["content"])
+                if msg["role"] == "assistant":
+                    _render_agent_trace(msg)
                 passages = msg.get("passages") or []
                 if passages:
                     _render_sources(passages, expanded=False)
@@ -345,7 +539,7 @@ def main() -> None:
                 ):
                     if st.button(
                         "Explain in more detail",
-                        key=f"detail_btn_{idx}",
+                        key=f"detail_btn_{selected_tid}_{idx}",
                         icon=":material/unfold_more:",
                     ):
                         st.session_state.detail_followup_prompt = msg["question"]
@@ -356,10 +550,17 @@ def main() -> None:
             st.session_state.detail_followup_prompt = None
             _handle_question(
                 followup,
+                memory=memory,
+                thread_id=selected_tid,
+                rag_mode=rag_mode,
                 k=max(top_k, 8),
                 book_filter=selected_book,
                 detail_level="Detailed",
                 response_language=answer_language,
+                use_hybrid=use_hybrid,
+                use_reranker=use_reranker,
+                use_query_rewrite=use_query_rewrite,
+                max_iterations=max_iterations,
             )
             st.rerun()
 
@@ -370,10 +571,17 @@ def main() -> None:
         if user_prompt:
             _handle_question(
                 user_prompt,
+                memory=memory,
+                thread_id=selected_tid,
+                rag_mode=rag_mode,
                 k=top_k,
                 book_filter=selected_book,
                 detail_level=detail_mode,
                 response_language=answer_language,
+                use_hybrid=use_hybrid,
+                use_reranker=use_reranker,
+                use_query_rewrite=use_query_rewrite,
+                max_iterations=max_iterations,
             )
 
     with tab_library:
@@ -505,6 +713,86 @@ def main() -> None:
             with st.container(border=True):
                 st.markdown(res.answer)
             _render_sources(res.passages, expanded=False)
+
+    with tab_eval:
+        with st.container(border=True):
+            st.subheader("RAG quality evaluation (RAGAS & offline checks)")
+            st.caption(
+                "Evaluate retrieval precision, citation presence, and answer faithfulness. "
+                "Offline checks use zero API calls; enabling RAGAS runs LLM-based Faithfulness, "
+                "Answer Relevancy, and Context Precision."
+            )
+            eval_question = st.text_input(
+                "Test question",
+                value="What does Sultan Bahoo say about Faqr?",
+            )
+            eval_reference = st.text_input(
+                "Optional expected reference answer",
+                value="Faqr embodies sincerity, love (Ishq), and spiritual devotion.",
+            )
+            eval_use_ragas = st.toggle(
+                "Run RAGAS LLM metrics (uses Gemini API calls)",
+                value=False,
+            )
+            if st.button("Run evaluation", icon=":material/analytics:", type="primary"):
+                try:
+                    with st.spinner("Running RAG pipeline and computing evaluation metrics..."):
+                        if rag_mode == "Agentic":
+                            run_res = run_agentic_rag(
+                                question=eval_question,
+                                k=top_k,
+                                book_filter=None if selected_book == "All Books" else selected_book,
+                                use_hybrid=use_hybrid,
+                                use_reranker=use_reranker,
+                                save_to_memory=False,
+                            )
+                        elif rag_mode == "Advanced":
+                            run_res = ask_books_advanced(
+                                question=eval_question,
+                                k=top_k,
+                                book_filter=None if selected_book == "All Books" else selected_book,
+                                use_hybrid=use_hybrid,
+                                use_reranker=use_reranker,
+                                use_query_rewrite=use_query_rewrite,
+                            )
+                        else:
+                            run_res = ask_books(
+                                question=eval_question,
+                                k=top_k,
+                                book_filter=None if selected_book == "All Books" else selected_book,
+                            )
+
+                        sample = EvalSampleInput(
+                            question=eval_question,
+                            answer=run_res.answer,
+                            contexts=[p.content for p in run_res.passages],
+                            reference=eval_reference,
+                        )
+                        eval_summary: EvaluationSummary = evaluate_with_ragas(
+                            [sample],
+                            run_ragas=eval_use_ragas,
+                        )
+                        st.session_state.eval_result = (run_res, eval_summary)
+                except MissingAPIKeyError as exc:
+                    st.warning(str(exc), icon=":material/key:")
+                except Exception as exc:
+                    st.error(f"Evaluation failed: {mask_secrets(str(exc))}")
+
+        if st.session_state.eval_result is not None:
+            run_res, eval_summary = st.session_state.eval_result
+            st.caption(eval_summary.note)
+            if eval_summary.local_scores:
+                cols = st.columns(len(eval_summary.local_scores))
+                for col, (metric_name, val) in zip(cols, eval_summary.local_scores.items()):
+                    col.metric(metric_name.replace("_", " ").title(), f"{val:.2f}")
+            if eval_summary.ragas_scores:
+                rcols = st.columns(len(eval_summary.ragas_scores))
+                for col, (metric_name, val) in zip(rcols, eval_summary.ragas_scores.items()):
+                    col.metric(f"RAGAS: {metric_name}", f"{val:.2f}")
+            with st.container(border=True):
+                st.markdown("**Generated Answer Evaluated**")
+                st.write(run_res.answer)
+            _render_sources(run_res.passages, expanded=False)
 
 
 if __name__ == "__main__":

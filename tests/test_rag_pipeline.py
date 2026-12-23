@@ -101,7 +101,7 @@ def test_build_rag_prompt_includes_book_and_page_citations():
     assert "Book: Noor Ul Huda | Page: 42" in concise_prompt
     assert "concise answer" in concise_prompt
     assert "detailed explanation" in detailed_prompt
-    assert "same language as the user's question" in concise_prompt
+    assert "Reply strictly in English when the User Question is written in English" in concise_prompt
     assert "clear, natural Urdu" in urdu_prompt
 
 
@@ -145,7 +145,8 @@ def test_ask_books_and_summarize_book_with_mocked_llm(tmp_path: Path):
     assert "sampled section" in sum_res.coverage_note
 
 
-def test_streamlit_app_renders_cleanly_without_api_key():
+def test_streamlit_app_renders_cleanly_without_api_key(monkeypatch, tmp_path: Path):
+    monkeypatch.setattr(config, "CONVERSATIONS_DB_PATH", tmp_path / "test_conv.db")
     app_path = Path(__file__).resolve().parent.parent / "app" / "ui" / "streamlit_app.py"
     at = AppTest.from_file(str(app_path), default_timeout=15)
     at.run()

@@ -57,6 +57,38 @@ DEFAULT_TOP_K: int = int(os.getenv("TOP_K", "5"))
 DEFAULT_RESPONSE_LANGUAGE: str = os.getenv("RESPONSE_LANGUAGE", "auto").strip().lower()
 
 # ---------------------------------------------------------------------------
+# Stage 2 — Advanced RAG Defaults (Hybrid BM25 + RRF + Reranker + Query Rewrite)
+# ---------------------------------------------------------------------------
+RETRIEVAL_CANDIDATE_K: int = int(os.getenv("RETRIEVAL_CANDIDATE_K", "15"))
+RRF_K: int = int(os.getenv("RRF_K", "60"))
+HYBRID_VECTOR_WEIGHT: float = float(os.getenv("HYBRID_VECTOR_WEIGHT", "1.0"))
+HYBRID_BM25_WEIGHT: float = float(os.getenv("HYBRID_BM25_WEIGHT", "1.0"))
+RERANKER_MODEL: str = os.getenv("RERANKER_MODEL", "cross-encoder/ms-marco-MiniLM-L-6-v2")
+ENABLE_HYBRID_SEARCH: bool = os.getenv("ENABLE_HYBRID_SEARCH", "true").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+}
+ENABLE_RERANKER: bool = os.getenv("ENABLE_RERANKER", "true").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+}
+ENABLE_QUERY_REWRITE: bool = os.getenv("ENABLE_QUERY_REWRITE", "true").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+}
+
+# ---------------------------------------------------------------------------
+# Stage 5 — Agentic RAG & SQLite Memory Defaults
+# ---------------------------------------------------------------------------
+CONVERSATIONS_DB_PATH: Path = _resolve_dir("CONVERSATIONS_DB_PATH", "data/conversations.db")
+AGENT_MAX_ITERATIONS: int = int(os.getenv("AGENT_MAX_ITERATIONS", "10"))
+AGENT_MAX_RETRIES: int = int(os.getenv("AGENT_MAX_RETRIES", "1"))
+AGENT_MIN_RELEVANCE_SCORE: float = float(os.getenv("AGENT_MIN_RELEVANCE_SCORE", "0.20"))
+
+# ---------------------------------------------------------------------------
 # Google Gemini Models (Phase 5)
 # ---------------------------------------------------------------------------
 GEMINI_EMBED_MODEL: str = os.getenv("GEMINI_EMBED_MODEL", "gemini-embedding-001")

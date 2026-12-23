@@ -1,160 +1,128 @@
-# Books Assistant RAG System – Chat with Your Books
+# Books Assistant RAG System – Stage 2 (Advanced RAG) & Stage 5 (Agentic RAG)
 
 **Your Personal Bilingual Knowledge Library (English & Urdu)**
 
-Books Assistant RAG System is a Retrieval-Augmented Generation (RAG) application built with Python, LangChain, ChromaDB, Google Gemini (`gemini-embedding-001` & `gemini-3.5-flash-lite`), and Streamlit. Upload or place PDF books inside `books/`, index them incrementally into a persistent local ChromaDB vector store, ask questions in English or Urdu across one or multiple books, inspect source page citations and excerpts, and generate grounded book summaries.
+Books Assistant RAG System is a modular Retrieval-Augmented Generation (RAG) application built with Python, LangChain, LangGraph, ChromaDB, BM25, Sentence Transformers, Google Gemini (`gemini-embedding-001` & `gemini-3.5-flash-lite`), RAGAS, SQLite, and Streamlit. It supports **Standard RAG**, **Stage 2 Advanced RAG**, and **Stage 5 Agentic RAG** with English and Urdu Q&A, page citations, and free-tier-friendly fallbacks.
 
 ---
 
-## 1. Problem Statement
+## 1. Key Capabilities
 
-Large personal collections of PDF books and research texts are difficult to search semantically. Keyword search misses conceptual phrasing, manual reading across hundreds of pages is slow, and general-purpose chatbots hallucinate without grounding in your exact book pages.
+### Core PDF & Vector Store Pipeline
+- **Safe Recursive PDF Ingestion (`app/services/pdf_loader.py`)**: Scans `books/` recursively, detects exact SHA-256 duplicates, unlocks empty-password PDFs, flags scanned/image-only PDFs as **OCR Required**, and isolates encrypted/corrupted files.
+- **Chunking (`app/services/text_splitter.py`)**: Splits documents with `RecursiveCharacterTextSplitter` (`chunk_size=1000`, `chunk_overlap=200`) and deterministic chunk IDs.
+- **Persistent Incremental ChromaDB (`app/services/vector_store.py`)**: Stores embeddings in `data/chroma_db/` with `index_manifest.json` tracking added, modified, and removed PDFs, plus `429` rate-limit retries and resumable batching.
 
-## 2. Project Objectives
+### Stage 2 — Advanced RAG
+- **LLM-Based Query Rewriting (`app/services/query_rewriter.py`)**: Converts conversational follow-ups and bilingual queries into standalone search queries (toggleable to save free-tier RPM).
+- **BM25 Lexical Search (`app/services/bm25_retriever.py`)**: Multilingual English/Urdu (`[\u0600-\u06FF]+`) BM25 index built locally over existing ChromaDB chunks with zero API calls.
+- **Hybrid Search + Reciprocal Rank Fusion (`app/services/retriever.py`)**: Combines ChromaDB vector results and BM25 lexical results using RRF (`score = sum(w / (60 + rank))`).
+- **Local Cross-Encoder Re-Ranking (`app/services/reranker.py`)**: Re-ranks candidate passages locally using `sentence-transformers` (`cross-encoder/ms-marco-MiniLM-L-6-v2`) with graceful fallback if offline.
+- **RAG Evaluation (`app/services/evaluator.py`)**: Supports **RAGAS** (`Faithfulness`, `ResponseRelevancy`, `LLMContextPrecisionWithoutReference`) alongside zero-API offline heuristic grounding checks.
 
-- Recursively discover and extract text from personal PDF book libraries while preserving book titles and page numbers.
-- Handle scanned/image-only pages, encrypted PDFs, corrupted files, and duplicate copies gracefully.
-- Persist vector embeddings locally in ChromaDB without re-indexing unchanged files.
-- Answer questions strictly from retrieved book context with inline book and page citations.
-- Provide an intuitive Streamlit web interface alongside clean, testable Python services.
+### Stage 5 — Agentic RAG
+- **LangGraph Workflow (`app/services/agentic_rag.py`)**: Stateful graph with strict `max_iterations` (`10`) and `max_retries` (`1`) bounds to prevent infinite loops.
+- **Intelligent Question Classification**: Routes queries into `greeting_or_meta`, `book_summary`, `book_search`, `out_of_scope`, or `book_qa`.
+- **Specialized Tools**: `book_search_tool`, `question_answering_tool`, and `book_summarization_tool`.
+- **Conditional Routing & Retrieval Retries**: Automatically rewrites and retries retrieval when passages are empty or below relevance threshold.
+- **Answer-Groundedness Checking**: Verifies citations and context overlap (plus optional LLM faithfulness check) before returning answers, or responds safely when information is unavailable in English or Urdu.
+- **SQLite Conversation Memory (`app/services/memory.py`)**: Persists LangGraph checkpoints (`SqliteSaver`) and multi-thread chat history + source passages in `data/conversations.db`.
 
-## 3. Features
+---
 
-- **Automatic PDF Discovery & Safe Ingestion**: Scans `books/` recursively, detects exact SHA-256 duplicates, flags scanned pages requiring OCR, and isolates corrupted or password-protected PDFs.
-- **Configurable Text Chunking**: Uses LangChain `RecursiveCharacterTextSplitter` (default `chunk_size=1000`, `chunk_overlap=200`).
-- **Incremental ChromaDB Persistence**: Persists vectors in `data/chroma_db/` with an `index_manifest.json` file that detects added, modified, and removed PDFs.
-- **Gemini AI Integration**: Uses `GoogleGenerativeAIEmbeddings` (`gemini-embedding-001`) and `ChatGoogleGenerativeAI` (`gemini-2.5-flash`) through LangChain.
-- **Interactive Streamlit UI**:
-  - Sidebar with library KPIs, API key status, book scope filter, concise/detailed answer toggle, top-k control, sync, and rebuild controls.
-  - Main dashboard KPIs, PDF upload manager, and offline PDF/chunk inspection button.
-  - Conversational chat interface with suggested prompts, expandable source citations & text excerpts, and "Explain in more detail" follow-ups.
-  - Dedicated Book Summarizer tab with explicit sampled-section coverage disclosure.
-- **CLI Companion**: Includes `run.py` / `app/main.py` (`--inspect`, `--sync`, `--ask`, `--lang`) for terminal workflows.
-
-## 4. Technologies Used
-
-- **Language**: Python 3.10+
-- **Orchestration**: LangChain (`langchain`, `langchain-core`, `langchain-community`, `langchain-text-splitters`, `langchain-chroma`, `langchain-google-genai`)
-- **Embeddings & LLM**: Google Gemini (`gemini-embedding-001`, `gemini-2.5-flash`)
-- **Vector Database**: ChromaDB (`data/chroma_db/`)
-- **PDF Processing**: `pypdf` + LangChain `PyPDFLoader`
-- **Frontend**: Streamlit
-- **Testing**: `pytest` (with mocked embeddings/LLMs and Streamlit `AppTest`)
-
-## 5. RAG Architecture
+## 2. Architecture & Workflow
 
 ```text
-User Question / Book Filter
-        ↓
-Gemini Embeddings (gemini-embedding-001)
-        ↓
-ChromaDB Semantic Similarity Search (data/chroma_db/)
-        ↓
-Top-K Retrieved Book Passages + Metadata (Book Name, Page, Score)
-        ↓
-Grounded Prompt Construction (Concise or Detailed)
-        ↓
-Gemini 2.5 Flash (ChatGoogleGenerativeAI)
-        ↓
-Grounded Answer + Inline [Book, Page] Citations + Expandable Excerpts
+User Question (English or Urdu)
+        │
+        ▼
+[LangGraph Classifier] ──► greeting_or_meta ──► Library Overview
+        │              ──► out_of_scope     ──► Safe Refusal (EN / UR)
+        │              ──► book_summary     ──► Book Summarization Tool
+        ▼
+[Stage 2 Hybrid Retrieval]
+  ├─ Optional LLM Query Rewrite
+  ├─ ChromaDB Vector Search (gemini-embedding-001)
+  ├─ Local BM25 Search (rank_bm25)
+  ├─ Reciprocal Rank Fusion (RRF)
+  └─ Local CrossEncoder Re-Ranking (sentence-transformers)
+        │
+        ▼
+[Conditional Check] ──(empty / low relevance)──► Query Rewrite & Retry
+        │
+        ▼
+[Gemini 3.5 Flash Lite Generation] (with SQLite Conversation History)
+        │
+        ▼
+[Groundedness Verification] ──(ungrounded & retries left)──► Retry
+        │
+        ▼
+Final Grounded Answer + Inline [Book Name, Page X] Citations + Trace
 ```
 
-## 6. Project Folder Structure
+---
 
-```text
-Rag System/
-├── books/                          # Personal PDF book library
-├── app/
-│   ├── main.py                     # CLI & Streamlit launcher
-│   ├── config.py                   # Centralized paths, models, & env loading
-│   ├── ui/
-│   │   └── streamlit_app.py        # Streamlit web interface
-│   ├── services/
-│   │   ├── pdf_loader.py           # Recursive PDF extraction, OCR & error checks
-│   │   ├── text_splitter.py        # RecursiveCharacterTextSplitter + metadata
-│   │   ├── embeddings.py           # GoogleGenerativeAIEmbeddings wrapper
-│   │   ├── vector_store.py         # Persistent ChromaDB + incremental manifest
-│   │   ├── retriever.py            # Semantic retrieval & book sampling
-│   │   └── rag_pipeline.py         # Grounded QA & book summarization
-│   └── utils/
-│       └── helpers.py              # SHA-256 hashing, sanitization, secret masking
-├── data/
-│   └── chroma_db/                  # Persistent ChromaDB + index_manifest.json
-├── tests/
-│   ├── test_pdf_loader.py
-│   ├── test_chunking.py
-│   ├── test_retriever.py
-│   ├── test_rag_pipeline.py
-│   └── ...
-├── .streamlit/config.toml
-├── .env                            # Local environment variables (gitignored)
-├── .env.example                    # Safe environment template
-├── .gitignore
-├── requirements.txt
-├── run.py
-└── README.md
-```
+## 3. Newly Added & Updated Modules
 
-## 7. Installation Instructions (Windows PowerShell)
+| Module | Role |
+| :--- | :--- |
+| `app/services/bm25_retriever.py` | Local multilingual BM25 index over `data/chroma_db/` chunks |
+| `app/services/query_rewriter.py` | Gemini query rewriting with rate-limit fallback |
+| `app/services/reranker.py` | Local `CrossEncoder` re-ranking (`sentence-transformers`) |
+| `app/services/retriever.py` | RRF fusion + `retrieve_advanced_passages` orchestrator |
+| `app/services/evaluator.py` | RAGAS + offline zero-API RAG quality evaluation |
+| `app/services/memory.py` | SQLite conversation threads + LangGraph `SqliteSaver` |
+| `app/services/agentic_rag.py` | LangGraph router, tools, retries, groundedness check, loop bounds |
+| `app/ui/streamlit_app.py` | 4-tab Streamlit UI (Chat, Library, Summarizer, Evaluation) + thread sidebar |
+
+---
+
+## 4. Installation Instructions (Windows PowerShell)
 
 ```powershell
 # 1. (Recommended) Create and activate a virtual environment
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 
-# 2. Install dependencies
+# 2. Install all dependencies
 pip install -r requirements.txt
+
+# 3. Configure environment variables
+Copy-Item .env.example .env
+# Edit .env and replace PASTE_YOUR_GEMINI_API_KEY_HERE with your GOOGLE_API_KEY
 ```
 
-## 8. Gemini API Key Configuration
+---
 
-1. Copy `.env.example` to `.env` (already created in this workspace):
-   ```powershell
-   Copy-Item .env.example .env
-   ```
-2. Open `.env` and replace the placeholder with your Google Gemini API key:
-   ```env
-   GOOGLE_API_KEY=PASTE_YOUR_GEMINI_API_KEY_HERE
-   ```
-3. Keep `.env` private (`.gitignore` excludes it automatically; never hardcode or share your key).
-
-## 9. How to Run the Application
+## 5. How to Run
 
 **Start the Streamlit web application:**
 ```powershell
 streamlit run app/ui/streamlit_app.py
 ```
-Or use the convenience launcher:
+Or via the root launcher:
 ```powershell
 python run.py
 ```
 
-**Optional offline PDF & chunk check (no API key required):**
+**CLI options (`run.py` / `app/main.py`):**
 ```powershell
+# Offline PDF & chunk inspection (no API key needed)
 python run.py --inspect
-```
 
-**Sync books to ChromaDB from the terminal (requires `GOOGLE_API_KEY`):**
-```powershell
+# Incremental index sync to ChromaDB (requires GOOGLE_API_KEY)
 python run.py --sync
+
+# Ask via Agentic RAG (default), Advanced RAG, or Standard RAG
+python run.py --ask "What does Sultan Bahoo say about Faqr?" --mode agentic
+python run.py --ask "سلطان باہو کے نزدیک فقر کیا ہے؟" --mode advanced --lang urdu
 ```
 
-## 10. How PDF Ingestion & Vector Database Persistence Work
+---
 
-1. `app/services/pdf_loader.py` recursively scans `books/` for `.pdf` files, computes SHA-256 hashes, extracts pages via `PyPDFLoader`, skips exact duplicates, flags empty/scanned pages requiring OCR, and isolates corrupted or encrypted PDFs without crashing.
-2. `app/services/text_splitter.py` splits pages into overlapping chunks (`chunk_size=1000`, `chunk_overlap=200`) while retaining `book_name`, `file_name`, `page_number`, and deterministic `chunk_id` metadata.
-3. `app/services/vector_store.py` persists embeddings in `data/chroma_db/` alongside `index_manifest.json`. On subsequent runs, unchanged PDFs are skipped, deleted PDFs have their chunks removed, and only newly added or modified PDFs are embedded.
+## 6. Testing Instructions
 
-## 11. Testing Instructions
-
-Run all automated tests (uses mocked embeddings/LLMs and Streamlit `AppTest`, no Gemini API key required):
+Run the complete test suite (uses mocked embeddings/LLMs and isolated `tmp_path` SQLite/ChromaDB stores — zero API calls required):
 ```powershell
 python -m pytest -v
 ```
-
-## 12. Future Improvements
-
-- Automatic OCR pipeline (`pytesseract` / `pdf2image`) for scanned image-only PDFs.
-- Hybrid BM25 + dense vector re-ranking for improved exact-term lookup.
-- Multi-user chat session persistence (SQLite/JSON export).
-- Support for EPUB and DOCX books directly inside the Streamlit uploader.

@@ -12,9 +12,10 @@ import sys
 from pathlib import Path
 
 from app import config
+from app.services.agentic_rag import run_agentic_rag
 from app.services.embeddings import MissingAPIKeyError
 from app.services.pdf_loader import load_books_library
-from app.services.rag_pipeline import ask_books
+from app.services.rag_pipeline import ask_books, ask_books_advanced
 from app.services.text_splitter import split_book_documents
 from app.services.vector_store import sync_library
 
@@ -86,6 +87,18 @@ def main(argv: list[str] | None = None) -> int:
         help="Answer language for --ask (default: auto).",
     )
     parser.add_argument(
+        "--mode",
+        choices=["standard", "advanced", "agentic"],
+        default="agentic",
+        help="RAG pipeline mode for --ask (default: agentic).",
+    )
+    parser.add_argument(
+        "--thread",
+        type=str,
+        default="cli-session",
+        help="SQLite conversation thread ID for --mode agentic (default: cli-session).",
+    )
+    parser.add_argument(
         "--port",
         type=int,
         default=8501,
@@ -105,11 +118,24 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.ask:
         try:
-            ans = ask_books(args.ask, response_language=args.lang)
+            if args.mode == "agentic":
+                ans = run_agentic_rag(
+                    args.ask,
+                    thread_id=args.thread,
+                    response_language=args.lang,
+                )
+            elif args.mode == "advanced":
+                ans = ask_books_advanced(args.ask, response_language=args.lang)
+            else:
+                ans = ask_books(args.ask, response_language=args.lang)
         except MissingAPIKeyError as exc:
             print(f"Configuration needed: {exc}", file=sys.stderr)
             return 1
         print(ans.answer)
+        if getattr(ans, "trace_steps", None):
+            print("\nAgent Trace:")
+            for step_line in ans.trace_steps:
+                print(f"  {step_line}")
         print("\nSources:")
         for idx, p in enumerate(ans.passages, start=1):
             print(f"[{idx}] {p.book_name} (Page {p.page_number}) - {p.source}")

@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Sequence
 
 from langchain_core.embeddings import Embeddings
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -14,8 +15,10 @@ from langchain_google_genai import ChatGoogleGenerativeAI
 from app import config
 from app.services.embeddings import MissingAPIKeyError
 from app.services.retriever import (
+    RetrievalOutcome,
     RetrievedPassage,
     get_book_passages_for_summary,
+    retrieve_advanced_passages,
     retrieve_relevant_passages,
 )
 from app.utils.helpers import mask_secrets
@@ -40,7 +43,7 @@ SYSTEM_PROMPT = (
 
 @dataclass
 class RAGResponse:
-    """Structured answer returned by the RAG pipeline."""
+    """Structured answer returned by Standard, Advanced, and Agentic RAG pipelines."""
 
     question: str
     answer: str
@@ -50,6 +53,11 @@ class RAGResponse:
     response_language: ResponseLanguage = "auto"
     book_filter: str | None = None
     coverage_note: str | None = None
+    effective_query: str | None = None
+    query_rewritten: bool = False
+    used_hybrid: bool = False
+    used_reranker: bool = False
+    reranker_note: str = ""
 
 
 def get_chat_model(
@@ -94,9 +102,11 @@ def _language_instruction(response_language: ResponseLanguage) -> str:
             "language. Keep inline source citations in [Book Name, Page X] format."
         )
     return (
-        "Language requirement: Respond in the same language as the user's question (English or Urdu). "
-        "If the question is in Urdu script or requests Urdu, reply in clear, natural Urdu (اردو) "
-        "while keeping inline source citations in [Book Name, Page X] format."
+        "Language requirement: Reply strictly in English when the User Question is written in "
+        "English/Latin letters (unless the user explicitly requests Urdu), even if some retrieved "
+        "book excerpts contain Urdu or Persian text. Reply in clear, natural Urdu (اردو) when "
+        "the User Question is written in Urdu script or explicitly requests Urdu. "
+        "Always keep inline source citations in [Book Name, Page X] format."
     )
 
 
@@ -105,6 +115,7 @@ def build_rag_prompt(
     passages: list[RetrievedPassage],
     detail_level: DetailLevel = "concise",
     response_language: ResponseLanguage = "auto",
+    chat_history: Sequence[dict[str, Any]] | None = None,
 ) -> str:
     """Construct the grounded prompt sent to Gemini."""
     style_instruction = (
@@ -117,14 +128,59 @@ def build_rag_prompt(
     )
     lang_instruction = _language_instruction(response_language)
     context_text = format_context_blocks(passages)
+
+    history_section = ""
+    if chat_history:
+        turns: list[str] = []
+        for msg in list(chat_history)[-4:]:
+            role = str(msg.get("role", "user")).capitalize()
+            content = str(msg.get("content", "")).strip()
+            if content:
+                turns.append(f"{role}: {content[:300]}")
+        if turns:
+            history_section = "Recent Conversation Context:\n" + "\n".join(turns) + "\n\n"
+
     return (
         f"Style requirement: {style_instruction}\n"
         f"{lang_instruction}\n\n"
+        f"{history_section}"
         f"Retrieved Book Context:\n{context_text}\n\n"
         f"---\n\n"
         f"User Question: {question}\n\n"
         f"Grounded Answer:"
     )
+
+
+def _invoke_chat_with_retry(
+    chat_model: BaseChatModel,
+    messages: list[Any],
+    max_retries: int = 2,
+) -> str:
+    """Invoke Gemini chat model with transient 429 rate-limit retries."""
+    delay = 8
+    for attempt in range(max_retries + 1):
+        try:
+            response = chat_model.invoke(messages)
+            return _extract_text_content(response).strip()
+        except MissingAPIKeyError:
+            raise
+        except Exception as exc:
+            msg = str(exc).lower()
+            is_rate_limit = "429" in msg or "resource_exhausted" in msg or "quota" in msg
+            if is_rate_limit and attempt < max_retries:
+                time.sleep(delay)
+                delay *= 2
+                continue
+            raise RuntimeError(f"Gemini generation failed: {mask_secrets(str(exc))}") from exc
+    return ""
+
+
+def _resolve_language(response_language: ResponseLanguage | None) -> ResponseLanguage:
+    if response_language in ("auto", "english", "urdu"):
+        return response_language
+    if config.DEFAULT_RESPONSE_LANGUAGE in ("auto", "english", "urdu"):
+        return config.DEFAULT_RESPONSE_LANGUAGE  # type: ignore[return-value]
+    return "auto"
 
 
 def ask_books(
@@ -133,21 +189,14 @@ def ask_books(
     book_filter: str | None = None,
     detail_level: DetailLevel = "concise",
     response_language: ResponseLanguage | None = None,
+    chat_history: Sequence[dict[str, Any]] | None = None,
     embeddings: Embeddings | None = None,
     llm: BaseChatModel | None = None,
     chroma_db_dir: Path | None = None,
     collection_name: str | None = None,
 ) -> RAGResponse:
-    """Execute full semantic retrieval + Gemini grounded generation."""
-    resolved_lang: ResponseLanguage = (
-        response_language
-        if response_language in ("auto", "english", "urdu")
-        else (
-            config.DEFAULT_RESPONSE_LANGUAGE
-            if config.DEFAULT_RESPONSE_LANGUAGE in ("auto", "english", "urdu")
-            else "auto"
-        )
-    )
+    """Execute standard semantic retrieval + Gemini grounded generation."""
+    resolved_lang = _resolve_language(response_language)
     passages = retrieve_relevant_passages(
         query=question,
         k=k,
@@ -163,20 +212,12 @@ def ask_books(
         passages,
         detail_level=detail_level,
         response_language=resolved_lang,
+        chat_history=chat_history,
     )
-
-    try:
-        response = chat_model.invoke(
-            [
-                SystemMessage(content=SYSTEM_PROMPT),
-                HumanMessage(content=user_prompt),
-            ]
-        )
-        answer_text = _extract_text_content(response).strip()
-    except MissingAPIKeyError:
-        raise
-    except Exception as exc:
-        raise RuntimeError(f"Gemini generation failed: {mask_secrets(str(exc))}") from exc
+    answer_text = _invoke_chat_with_retry(
+        chat_model,
+        [SystemMessage(content=SYSTEM_PROMPT), HumanMessage(content=user_prompt)],
+    )
 
     return RAGResponse(
         question=question,
@@ -186,6 +227,72 @@ def ask_books(
         detail_level=detail_level,
         response_language=resolved_lang,
         book_filter=book_filter,
+        effective_query=question,
+    )
+
+
+def ask_books_advanced(
+    question: str,
+    k: int | None = None,
+    candidate_k: int | None = None,
+    book_filter: str | None = None,
+    detail_level: DetailLevel = "concise",
+    response_language: ResponseLanguage | None = None,
+    use_hybrid: bool = True,
+    use_reranker: bool = True,
+    use_query_rewrite: bool = True,
+    chat_history: Sequence[dict[str, Any]] | None = None,
+    embeddings: Embeddings | None = None,
+    llm: BaseChatModel | None = None,
+    rerank_scorer: Any | None = None,
+    chroma_db_dir: Path | None = None,
+    collection_name: str | None = None,
+) -> RAGResponse:
+    """Stage 2 Advanced RAG: Query Rewrite -> Hybrid (Vector+BM25+RRF) -> Rerank -> Gemini."""
+    resolved_lang = _resolve_language(response_language)
+    chat_model = llm or get_chat_model()
+
+    retrieval: RetrievalOutcome = retrieve_advanced_passages(
+        query=question,
+        k=k,
+        candidate_k=candidate_k,
+        book_filter=book_filter,
+        use_hybrid=use_hybrid,
+        use_reranker=use_reranker,
+        use_query_rewrite=use_query_rewrite,
+        chat_history=list(chat_history) if chat_history else None,
+        embeddings=embeddings,
+        llm=chat_model,
+        rerank_scorer=rerank_scorer,
+        chroma_db_dir=chroma_db_dir,
+        collection_name=collection_name,
+    )
+
+    user_prompt = build_rag_prompt(
+        question,
+        retrieval.passages,
+        detail_level=detail_level,
+        response_language=resolved_lang,
+        chat_history=chat_history,
+    )
+    answer_text = _invoke_chat_with_retry(
+        chat_model,
+        [SystemMessage(content=SYSTEM_PROMPT), HumanMessage(content=user_prompt)],
+    )
+
+    return RAGResponse(
+        question=question,
+        answer=answer_text,
+        passages=retrieval.passages,
+        model_name=getattr(chat_model, "model", config.GEMINI_CHAT_MODEL),
+        detail_level=detail_level,
+        response_language=resolved_lang,
+        book_filter=book_filter,
+        effective_query=retrieval.effective_query,
+        query_rewritten=retrieval.query_rewritten,
+        used_hybrid=retrieval.used_hybrid,
+        used_reranker=retrieval.used_reranker,
+        reranker_note=retrieval.reranker_note,
     )
 
 

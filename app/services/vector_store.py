@@ -139,8 +139,8 @@ def _add_batch_with_retry(
     ids: list[str],
     max_retries: int = 2,
 ) -> None:
-    """Add a chunk batch to ChromaDB, retrying briefly on transient 429 rate limits."""
-    delay = 15
+    """Add a chunk batch to ChromaDB, retrying across 60s rolling rate-limit windows."""
+    delays = (30, 62)
     for attempt in range(max_retries + 1):
         try:
             vector_store.add_documents(documents=docs, ids=ids)
@@ -149,8 +149,8 @@ def _add_batch_with_retry(
             msg = str(exc).lower()
             is_rate_limit = "429" in msg or "resource_exhausted" in msg or "quota" in msg
             if is_rate_limit and attempt < max_retries:
-                time.sleep(delay)
-                delay *= 2
+                wait_sec = delays[attempt] if attempt < len(delays) else 62
+                time.sleep(wait_sec)
                 continue
             raise
 
@@ -244,6 +244,24 @@ def get_library_stats(
                     "chunks": int(entry.get("chunk_count", 0)),
                     "status": "Partial OCR" if entry.get("status") == "partial_ocr" else "Indexed",
                     "warning": entry.get("warning", ""),
+                    "size_bytes": info["size_bytes"],
+                    "indexed_at": entry.get("indexed_at", ""),
+                }
+            )
+        elif entry and entry.get("file_hash") == info["file_hash"] and entry.get("status") == "partial_index":
+            indexed_count += 1
+            pending_count += 1
+            pages = int(entry.get("total_pages", 0))
+            total_pages += pages
+            rows.append(
+                {
+                    "book_name": entry.get("book_name", normalize_book_title(info["path"])),
+                    "file_name": info["file_name"],
+                    "source": source,
+                    "pages": pages,
+                    "chunks": int(entry.get("chunk_count", 0)),
+                    "status": "Partial Index",
+                    "warning": entry.get("warning", "Sync paused due to rate limit; click Sync to resume."),
                     "size_bytes": info["size_bytes"],
                     "indexed_at": entry.get("indexed_at", ""),
                 }
@@ -465,6 +483,7 @@ def sync_library(
         pending_pairs = [
             (doc, cid) for doc, cid in zip(chunks, chunk_ids) if cid not in existing_ids
         ]
+        embedded_so_far = len(chunks) - len(pending_pairs)
 
         try:
             for start in range(0, len(pending_pairs), batch_size):
@@ -472,6 +491,7 @@ def sync_library(
                 batch_docs = [pair[0] for pair in batch]
                 batch_ids = [pair[1] for pair in batch]
                 _add_batch_with_retry(vector_store, batch_docs, batch_ids)
+                embedded_so_far += len(batch)
         except Exception as exc:
             err_msg = mask_secrets(str(exc))
             if "429" in err_msg or "RESOURCE_EXHAUSTED" in err_msg:
@@ -480,6 +500,22 @@ def sync_library(
                     "Already-embedded batches are saved; wait briefly or check your "
                     "Google AI Studio quota, then click Sync again to resume."
                 )
+            if embedded_so_far > 0:
+                saved_ids = [cid for cid in chunk_ids if cid in _get_existing_chroma_ids(target_chroma, target_collection)]
+                manifest_books[source] = {
+                    "book_name": load_res.book_name,
+                    "file_name": load_res.file_name,
+                    "file_hash": load_res.file_hash,
+                    "total_pages": load_res.total_pages,
+                    "extracted_pages": load_res.extracted_pages,
+                    "scanned_pages": load_res.scanned_pages,
+                    "chunk_count": len(saved_ids),
+                    "chunk_ids": saved_ids,
+                    "status": "partial_index",
+                    "warning": f"Indexed {len(saved_ids)}/{len(chunks)} chunks; click Sync to resume.",
+                    "indexed_at": now_iso,
+                }
+                save_manifest(manifest, manifest_path)
             result.failed_books.append((load_res.file_name, err_msg))
             continue
 
@@ -504,7 +540,9 @@ def sync_library(
             result.added_books.append(load_res.file_name)
 
     result.indexed_books = sum(
-        1 for b in manifest_books.values() if b.get("status") in {"indexed", "partial_ocr"}
+        1
+        for b in manifest_books.values()
+        if b.get("status") in {"indexed", "partial_ocr", "partial_index"}
     )
     result.total_chunks = _count_chroma_chunks(target_chroma, target_collection)
     result.total_pages = sum(int(b.get("total_pages", 0)) for b in manifest_books.values())
