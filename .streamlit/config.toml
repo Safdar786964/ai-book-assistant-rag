@@ -1,0 +1,35 @@
+[theme]
+base = "light"
+primaryColor = "#0F766E"
+backgroundColor = "#FCFBF8"
+secondaryBackgroundColor = "#F3EFE6"
+textColor = "#1C1917"
+linkColor = "#0F766E"
+borderColor = "#E2DDD2"
+codeBackgroundColor = "#F3EFE6"
+codeTextColor = "#1C1917"
+
+# Semantic status & badge palette
+greenColor = "#15803D"
+blueColor = "#0F766E"
+orangeColor = "#B45309"
+redColor = "#B91C1C"
+
+# Editorial typography & refined corners
+font = "'Plus Jakarta Sans':https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+headingFont = "'Lora':https://fonts.googleapis.com/css2?family=Lora:wght@600;700&display=swap"
+baseFontSize = 15
+baseRadius = "10px"
+buttonRadius = "8px"
+showWidgetBorder = true
+showSidebarBorder = true
+linkUnderline = false
+dataframeBorderColor = "#E2DDD2"
+dataframeHeaderBackgroundColor = "#EFEAE0"
+
+[theme.sidebar]
+backgroundColor = "#F5F1E8"
+secondaryBackgroundColor = "#EAE4D7"
+borderColor = "#DDD6C7"
+textColor = "#1C1917"
+primaryColor = "#0F766E"
