@@ -1,3 +1,14 @@
+---
+title: Books Assistant RAG System
+emoji: 📚
+colorFrom: green
+colorTo: teal
+sdk: docker
+app_port: 8501
+pinned: false
+short_description: Bilingual English & Urdu Agentic RAG Book Assistant
+---
+
 # Books Assistant RAG System – Stage 2 (Advanced RAG) & Stage 5 (Agentic RAG)
 
 **Your Personal Bilingual Knowledge Library (English & Urdu)**
