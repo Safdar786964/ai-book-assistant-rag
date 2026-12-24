@@ -33,3 +33,6 @@ secondaryBackgroundColor = "#EAE4D7"
 borderColor = "#DDD6C7"
 textColor = "#1C1917"
 primaryColor = "#0F766E"
+
+[browser]
+gatherUsageStats = false

@@ -540,3 +540,57 @@ def test_agentic_rag_respects_query_rewrite_and_llm_groundedness_settings(tmp_pa
     assert "مرشد کامل" in res.effective_query
 
 
+def test_cloud_lightweight_fallback_and_deduplication(tmp_path: Path, monkeypatch):
+    from app.services.reranker import rerank_passages
+    from app.services.vector_store import deduplicate_vector_store
+
+    chroma_dir = tmp_path / "chroma_db"
+    monkeypatch.setattr(config, "EMBEDDING_BACKEND", "local")
+    monkeypatch.setattr(config, "LOCAL_EMBED_MODEL", "fake-multilingual")
+    fake_emb = _MultilingualFakeEmbeddings()
+
+    raw_docs = [
+        Document(
+            page_content="نور الہدیٰ کے مطابق مرشدِ کامل طالب کو معرفتِ الٰہی عطا فرماتا ہے۔",
+            metadata={"book_name": "Noor Ul Huda U S", "file_name": "noor.pdf", "source": "books/noor.pdf", "page_number": 5, "book_language": "ur", "page_language": "ur"},
+        ),
+        Document(
+            page_content="نور الہدیٰ کے مطابق مرشدِ کامل طالب کو معرفتِ الٰہی عطا فرماتا ہے۔",
+            metadata={"book_name": "Noor Ul Huda U S", "file_name": "noor.pdf", "source": "books/noor.pdf", "page_number": 6, "book_language": "ur", "page_language": "ur"},
+        ),
+    ]
+    # Test splitter deduplication
+    dedup_split = split_book_documents(raw_docs, chunk_size=500, chunk_overlap=50, deduplicate=True)
+    assert dedup_split.total_chunks == 1
+
+    # Manually insert duplicate chunks to verify deduplicate_vector_store() cleans ChromaDB
+    dup_split = split_book_documents(raw_docs, chunk_size=500, chunk_overlap=50, deduplicate=False)
+    store = get_chroma_vector_store(embeddings=fake_emb, chroma_db_dir=chroma_dir)
+    store.add_documents(dup_split.chunks, ids=[c.metadata["chunk_id"] for c in dup_split.chunks])
+    assert store._collection.count() == 2
+
+    removed = deduplicate_vector_store(chroma_db_dir=chroma_dir)
+    assert removed == 1
+    assert store._collection.count() == 1
+
+    # Simulate lightweight cloud container (PyTorch / sentence-transformers absent)
+    monkeypatch.setattr(config, "local_embeddings_available", lambda: False)
+    outcome = retrieve_advanced_passages(
+        query="مرشدِ کامل کی معرفت",
+        k=2,
+        use_hybrid=True,
+        use_reranker=True,
+        use_query_rewrite=False,
+        embeddings=None,
+        chroma_db_dir=chroma_dir,
+    )
+    assert len(outcome.passages) == 1
+    assert outcome.passages[0].book_name == "Noor Ul Huda U S"
+    assert "lightweight multilingual" in outcome.reranker_note
+
+    rerank_res = rerank_passages("مرشد کامل", outcome.passages, top_k=1, enabled=True)
+    assert rerank_res.applied is True
+    assert rerank_res.model_name == "lightweight-multilingual-lexical"
+
+
+

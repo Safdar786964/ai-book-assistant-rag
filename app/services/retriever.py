@@ -10,8 +10,9 @@ import chromadb
 from langchain_core.embeddings import Embeddings
 
 from app import config
+from app.services.embeddings import LocalEmbeddingsUnavailableError
 from app.services.urdu_text import LanguageCode, detect_text_language, normalize_urdu_for_search
-from app.services.vector_store import get_chroma_vector_store
+from app.services.vector_store import get_chroma_vector_store, load_manifest
 
 
 class EmptyVectorStoreError(RuntimeError):
@@ -243,11 +244,49 @@ def retrieve_relevant_passages(
     target_collection = collection_name or config.CHROMA_COLLECTION_NAME
     top_k = k or config.DEFAULT_TOP_K
 
-    store = get_chroma_vector_store(
-        embeddings=embeddings,
-        chroma_db_dir=target_dir,
-        collection_name=target_collection,
-    )
+    # In lightweight cloud environments without PyTorch/SentenceTransformers, or when active
+    # embedding backend differs from the persisted 384-d local index, fall back cleanly to
+    # Urdu-normalized BM25 search over existing ChromaDB chunks without breaking dimensions.
+    if embeddings is None:
+        manifest = load_manifest(target_dir / "index_manifest.json")
+        manifest_backend = str(manifest.get("embed_backend", "")).strip().lower()
+        active_backend = (config.EMBEDDING_BACKEND or "local").strip().lower()
+        if (
+            (active_backend == "local" and not config.local_embeddings_available())
+            or (manifest_backend == "local" and active_backend != "local" and manifest.get("books"))
+        ):
+            from app.services.bm25_retriever import bm25_search
+
+            lang_set = set(language_filter) if language_filter else None
+            return bm25_search(
+                query=cleaned_query,
+                k=top_k,
+                book_filter=book_filter,
+                language_filter=lang_set,
+                chroma_db_dir=target_dir,
+                collection_name=target_collection,
+                raise_if_empty=True,
+            )
+
+    try:
+        store = get_chroma_vector_store(
+            embeddings=embeddings,
+            chroma_db_dir=target_dir,
+            collection_name=target_collection,
+        )
+    except LocalEmbeddingsUnavailableError:
+        from app.services.bm25_retriever import bm25_search
+
+        lang_set = set(language_filter) if language_filter else None
+        return bm25_search(
+            query=cleaned_query,
+            k=top_k,
+            book_filter=book_filter,
+            language_filter=lang_set,
+            chroma_db_dir=target_dir,
+            collection_name=target_collection,
+            raise_if_empty=True,
+        )
 
     total_docs = store._collection.count()
     if total_docs == 0:
@@ -268,11 +307,25 @@ def retrieve_relevant_passages(
     else:
         search_filter = None
 
-    results = store.similarity_search_with_score(
-        cleaned_query,
-        k=min(top_k, total_docs),
-        filter=search_filter,
-    )
+    try:
+        results = store.similarity_search_with_score(
+            cleaned_query,
+            k=min(top_k, total_docs),
+            filter=search_filter,
+        )
+    except LocalEmbeddingsUnavailableError:
+        from app.services.bm25_retriever import bm25_search
+
+        lang_set = set(language_filter) if language_filter else None
+        return bm25_search(
+            query=cleaned_query,
+            k=top_k,
+            book_filter=book_filter,
+            language_filter=lang_set,
+            chroma_db_dir=target_dir,
+            collection_name=target_collection,
+            raise_if_empty=True,
+        )
 
     passages: list[RetrievedPassage] = []
     for doc, distance in results:

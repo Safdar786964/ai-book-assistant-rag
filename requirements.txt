@@ -1,4 +1,8 @@
-# LangChain Core & Integrations
+# Lightweight Cloud Requirements (Streamlit Community Cloud — under 1 GB RAM)
+# Excludes PyTorch, SentenceTransformers, EasyOCR, and RAGAS so cloud builds fast
+# and stays within free-tier memory limits. For full local OCR/ML, install requirements-local.txt.
+
+# Core LangChain & Gemini Cloud Integrations
 langchain>=0.3.0
 langchain-community>=0.3.0
 langchain-core>=0.3.0
@@ -6,26 +10,18 @@ langchain-google-genai>=2.0.0
 langchain-chroma>=0.2.0
 langchain-text-splitters>=0.3.0
 
-# Stage 2 — Advanced RAG (BM25, Local Re-Ranking, Evaluation)
+# Stage 2 & Stage 5 Retrieval & Agentic RAG (Lightweight CPU, zero PyTorch)
 rank-bm25>=0.2.2
-sentence-transformers>=3.0.0
-ragas>=0.2.0
-
-# Stage 5 — Agentic RAG & SQLite Memory
 langgraph>=1.0.0
 langgraph-checkpoint-sqlite>=2.0.0
 
-# Vector Store & PDF Processing (with Multilingual OCR & RTL support)
+# Vector Store & Digital PDF Text Reading
 chromadb>=0.5.0
 pypdf>=4.0.0
 pymupdf>=1.24.0
 python-bidi>=0.6.0
-pytesseract>=0.3.10
-easyocr>=1.7.0
 
 # Configuration & UI
 python-dotenv>=1.0.0
 streamlit>=1.40.0
-
-# Testing
-pytest>=8.0.0
+pandas>=2.0.0

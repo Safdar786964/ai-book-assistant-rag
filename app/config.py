@@ -5,6 +5,7 @@ Loads settings from `.env` using `python-dotenv`. Never hardcodes API keys.
 
 from __future__ import annotations
 
+import importlib.util
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -131,13 +132,25 @@ GEMINI_CHAT_MODEL: str = os.getenv("GEMINI_CHAT_MODEL", "gemini-3.5-flash-lite")
 GEMINI_TEMPERATURE: float = float(os.getenv("GEMINI_TEMPERATURE", "0.2"))
 
 OCR_CACHE_DIR: Path = _resolve_dir("OCR_CACHE_DIR", "data/ocr_cache")
-ENABLE_LOCAL_OCR: bool = os.getenv("ENABLE_LOCAL_OCR", "true").strip().lower() in {
-    "1",
-    "true",
-    "yes",
-}
+IS_CLOUD_ENV: bool = (
+    os.getenv("CLOUD_MODE", "").strip().lower() in {"1", "true", "yes"}
+    or bool(os.getenv("STREAMLIT_SHARING_MODE"))
+    or Path("/mount/src").exists()
+)
+ENABLE_LOCAL_OCR: bool = (
+    False
+    if IS_CLOUD_ENV
+    else os.getenv("ENABLE_LOCAL_OCR", "true").strip().lower() in {"1", "true", "yes"}
+)
 OCR_DPI: int = int(os.getenv("OCR_DPI", "150"))
-OCR_MAX_NEW_PAGES: int = int(os.getenv("OCR_MAX_NEW_PAGES", "15"))  # 0=cache-only, <0=unlimited
+OCR_MAX_NEW_PAGES: int = (
+    0 if IS_CLOUD_ENV else int(os.getenv("OCR_MAX_NEW_PAGES", "15"))  # 0=cache-only, <0=unlimited
+)
+
+
+def local_embeddings_available() -> bool:
+    """Return True when PyTorch/SentenceTransformers is installed for local embeddings."""
+    return importlib.util.find_spec("sentence_transformers") is not None
 OCR_CACHE_FLUSH_EVERY: int = max(1, int(os.getenv("OCR_CACHE_FLUSH_EVERY", "1")))
 OCR_MAX_IMAGE_SIDE: int = max(400, int(os.getenv("OCR_MAX_IMAGE_SIDE", "1100")))
 OCR_PAUSE_SECONDS: float = max(0.0, float(os.getenv("OCR_PAUSE_SECONDS", "0.0")))

@@ -142,7 +142,11 @@ def load_single_pdf(
     computed_hash = file_hash or sha256_file(file_path)
     size_bytes = file_path.stat().st_size if file_path.exists() else 0
     fallback_title = normalize_book_title(file_path)
-    run_ocr = config.ENABLE_LOCAL_OCR if enable_ocr is None else enable_ocr
+    run_ocr = (
+        False
+        if (enable_ocr is None and config.IS_CLOUD_ENV)
+        else (config.ENABLE_LOCAL_OCR if enable_ocr is None else enable_ocr)
+    )
 
     # 1. Inspect structural integrity, encryption, and page count via PdfReader.
     try:
@@ -267,6 +271,8 @@ def load_single_pdf(
     effective_ocr_cap = ocr_max_pages
     if effective_ocr_cap is None:
         effective_ocr_cap = None if config.OCR_MAX_NEW_PAGES < 0 else config.OCR_MAX_NEW_PAGES
+    elif effective_ocr_cap < 0:
+        effective_ocr_cap = None
 
     if needs_ocr_pages and run_ocr:
         ocr_results, ocr_note = ocr_pdf_pages(

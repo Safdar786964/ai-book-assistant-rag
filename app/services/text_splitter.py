@@ -29,6 +29,7 @@ def split_book_documents(
     documents: list[Document],
     chunk_size: int | None = None,
     chunk_overlap: int | None = None,
+    deduplicate: bool = True,
 ) -> SplitResult:
     """Split extracted page documents into overlapping chunks while preserving metadata."""
     resolved_size = chunk_size if chunk_size is not None else config.CHUNK_SIZE
@@ -58,6 +59,7 @@ def split_book_documents(
     raw_chunks = splitter.split_documents(documents)
 
     clean_chunks: list[Document] = []
+    seen_texts: set[tuple[str, str]] = set()
     last_page_key: str | None = None
     chunk_idx = 0
 
@@ -67,6 +69,14 @@ def split_book_documents(
             continue
 
         meta = dict(chunk.metadata or {})
+        if deduplicate:
+            dedup_key = (
+                str(meta.get("book_name", meta.get("source", ""))).strip().lower(),
+                " ".join(text.lower().split()),
+            )
+            if dedup_key in seen_texts:
+                continue
+            seen_texts.add(dedup_key)
         source = str(meta.get("source", "unknown"))
         page_num = meta.get("page_number", meta.get("page", 1))
         page_key = f"{source}:{page_num}"

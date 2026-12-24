@@ -431,7 +431,9 @@ def sync_library(
     existing_manifest = load_manifest(manifest_path)
     model_changed = _manifest_model_mismatch(existing_manifest, active_backend, active_model)
 
-    if (rebuild and not only_books) or (model_changed and embeddings is None):
+    if (rebuild and not only_books and not config.IS_CLOUD_ENV) or (
+        model_changed and embeddings is None and not config.IS_CLOUD_ENV
+    ):
         clear_vector_store(target_chroma, manifest_path)
 
     manifest = load_manifest(manifest_path)
@@ -450,9 +452,12 @@ def sync_library(
         rebuilt_for_model_change=bool(model_changed and not rebuild and embeddings is None),
     )
 
-    # 1. Remove deleted books from ChromaDB and manifest (full sync only).
+    # 1. Remove deleted books from ChromaDB and manifest (full local sync only; never wipe
+    # pre-indexed cloud chunks when PDFs are intentionally excluded from deployment).
     removed_sources = (
-        [] if only_books else [src for src in list(manifest_books.keys()) if src not in canonical_disk]
+        []
+        if (only_books or (config.IS_CLOUD_ENV and not canonical_disk))
+        else [src for src in list(manifest_books.keys()) if src not in canonical_disk]
     )
     for src in removed_sources:
         entry = manifest_books.pop(src)
@@ -676,3 +681,59 @@ def sync_library(
         f"{len(result.removed_books)} removed, {len(result.skipped_unchanged)} unchanged."
     )
     return result
+
+
+def deduplicate_vector_store(
+    chroma_db_dir: Path | None = None,
+    collection_name: str | None = None,
+    manifest_path: Path | None = None,
+) -> int:
+    """Remove duplicate normalized chunk texts from ChromaDB and update manifest chunk IDs."""
+    target_dir = Path(chroma_db_dir or config.CHROMA_DB_DIR)
+    target_collection = collection_name or config.CHROMA_COLLECTION_NAME
+    m_path = Path(manifest_path or (target_dir / "index_manifest.json"))
+
+    if not target_dir.exists():
+        return 0
+
+    client = chromadb.PersistentClient(path=str(target_dir))
+    try:
+        col = client.get_collection(name=target_collection)
+    except Exception:
+        return 0
+
+    raw = col.get(include=["documents", "metadatas"])
+    ids = raw.get("ids") or []
+    docs = raw.get("documents") or []
+    metas = raw.get("metadatas") or []
+
+    seen: set[tuple[str, str]] = set()
+    dup_ids: list[str] = []
+    for cid, doc, meta in zip(ids, docs, metas):
+        bname = str((meta or {}).get("book_name", "")).strip().lower()
+        norm_text = " ".join(str(doc or "").lower().split())
+        key = (bname, norm_text)
+        if key in seen:
+            dup_ids.append(str(cid))
+        else:
+            seen.add(key)
+
+    if not dup_ids:
+        return 0
+
+    _delete_ids_from_chroma(dup_ids, target_dir, target_collection)
+
+    dup_set = set(dup_ids)
+    manifest = load_manifest(m_path)
+    for entry in (manifest.get("books") or {}).values():
+        old_cids = entry.get("chunk_ids") or []
+        kept = [cid for cid in old_cids if cid not in dup_set]
+        if len(kept) != len(old_cids):
+            entry["chunk_ids"] = kept
+            entry["chunk_count"] = len(kept)
+    save_manifest(manifest, m_path)
+
+    from app.services.bm25_retriever import invalidate_bm25_cache
+
+    invalidate_bm25_cache()
+    return len(dup_ids)

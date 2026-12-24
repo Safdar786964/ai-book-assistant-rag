@@ -43,8 +43,19 @@ SUGGESTED_QUESTIONS: dict[str, str] = {
 }
 
 
-def _get_memory() -> SQLiteConversationMemory:
-    return SQLiteConversationMemory(config.CONVERSATIONS_DB_PATH)
+@st.cache_resource(show_spinner=False)
+def _get_memory(db_path_str: str) -> SQLiteConversationMemory:
+    return SQLiteConversationMemory(Path(db_path_str))
+
+
+@st.cache_resource(show_spinner=False)
+def _cached_ocr_capabilities() -> dict[str, bool]:
+    return detect_ocr_capabilities()
+
+
+@st.cache_data(ttl=15, show_spinner=False)
+def _cached_library_stats(books_dir_str: str, chroma_dir_str: str):
+    return get_library_stats(books_dir=Path(books_dir_str), chroma_db_dir=Path(chroma_dir_str))
 
 
 def _init_session_state(memory: SQLiteConversationMemory) -> None:
@@ -273,6 +284,7 @@ def _run_sync(rebuild: bool = False, chunk_size: int | None = None, chunk_overla
             chunk_overlap=chunk_overlap,
         )
         st.session_state.last_sync = sync_res
+        _cached_library_stats.clear()
         if sync_res.api_key_missing:
             status_box.update(label="API key required to embed pending books", state="error")
             st.warning(sync_res.status_message, icon=":material/key:")
@@ -285,10 +297,10 @@ def _run_sync(rebuild: bool = False, chunk_size: int | None = None, chunk_overla
 
 
 def main() -> None:
-    memory = _get_memory()
+    memory = _get_memory(str(config.CONVERSATIONS_DB_PATH))
     _init_session_state(memory)
 
-    stats = get_library_stats()
+    stats = _cached_library_stats(str(config.BOOKS_DIR), str(config.CHROMA_DB_DIR))
     indexed_book_names = sorted(
         {
             row["book_name"]
@@ -315,10 +327,15 @@ def main() -> None:
             else:
                 st.badge("Gemini API key missing", icon=":material/key:", color="orange")
 
-            st.caption(f"Embeddings: `{stats.embed_backend}` (`{stats.embed_model}`)")
-            ocr_caps = detect_ocr_capabilities()
+            mode_label = (
+                "Cloud lightweight (BM25 + RRF + Gemini)"
+                if (config.IS_CLOUD_ENV or not config.local_embeddings_available())
+                else f"{stats.embed_backend} (`{stats.embed_model}`)"
+            )
+            st.caption(f"Retrieval: {mode_label}")
+            ocr_caps = _cached_ocr_capabilities()
             ocr_ready = [k for k in ("pymupdf", "easyocr", "tesseract") if ocr_caps.get(k)]
-            st.caption(f"OCR tools: {', '.join(ocr_ready) if ocr_ready else 'none detected'}")
+            st.caption(f"OCR tools: {', '.join(ocr_ready) if ocr_ready else 'none (cloud mode)'}")
 
             if stats.embedding_model_changed:
                 st.warning("Embedding model changed — click Rebuild database.", icon=":material/sync_problem:")
@@ -485,11 +502,20 @@ def main() -> None:
             config.OCR_MAX_NEW_PAGES = int(ocr_pages_cap)
 
         st.subheader("Library sync")
+        if config.IS_CLOUD_ENV and stats.discovered_pdf_count == 0:
+            st.caption("Pre-indexed cloud database loaded. Upload digital PDFs to add more.")
         if st.button("Sync / index books", icon=":material/sync:", width="stretch", type="primary"):
             _run_sync(rebuild=False, chunk_size=int(chunk_size), chunk_overlap=int(chunk_overlap))
             st.rerun()
 
-        if st.button("Rebuild database", icon=":material/refresh:", width="stretch"):
+        rebuild_disabled = config.IS_CLOUD_ENV and stats.discovered_pdf_count == 0
+        if st.button(
+            "Rebuild database",
+            icon=":material/refresh:",
+            width="stretch",
+            disabled=rebuild_disabled,
+            help="Disabled in cloud mode when local PDFs are excluded." if rebuild_disabled else None,
+        ):
             _run_sync(rebuild=True, chunk_size=int(chunk_size), chunk_overlap=int(chunk_overlap))
             st.rerun()
 

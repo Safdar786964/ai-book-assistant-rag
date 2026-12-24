@@ -99,8 +99,9 @@ Final Grounded Answer + Inline [Book Name, Page X] Citations + Trace
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 
-# 2. Install all dependencies
-pip install -r requirements.txt
+# 2. Install full local dependencies (includes local E5 embeddings, CrossEncoder, EasyOCR, RAGAS)
+pip install -r requirements-local.txt
+# (Or install lightweight cloud-only dependencies via: pip install -r requirements.txt)
 
 # 3. Configure environment variables
 Copy-Item .env.example .env
@@ -145,6 +146,28 @@ python run.py --eval --eval-ragas
 python run.py --ask "نور الہدیٰ کے مطابق مرشدِ کامل کی کیا پہچان ہے؟" --mode agentic --lang urdu
 python run.py --ask "What does Sultan Bahoo say about Faqr?" --mode agentic
 ```
+
+---
+
+## 5B. Deploy to Streamlit Community Cloud
+
+`requirements.txt` is optimized for Streamlit Community Cloud (< 1 GB RAM, no PyTorch or EasyOCR downloads). Pre-indexed vectors in `data/chroma_db/` are loaded directly at startup without triggering OCR or rebuilds.
+
+1. Push the repository to GitHub (`.env`, `.streamlit/secrets.toml`, and `books/*.pdf` remain excluded via `.gitignore`).
+2. Open **https://share.streamlit.io** -> **Create app** -> select your repository (`main` branch).
+3. Set **Main file path** to **`app/ui/streamlit_app.py`** (or `streamlit_app.py`).
+4. Under **Advanced settings**:
+   - Choose **Python 3.11** (recommended) or `3.10`.
+   - Paste these **Secrets**:
+     ```toml
+     GOOGLE_API_KEY = "YOUR_GEMINI_API_KEY"
+     CLOUD_MODE = "true"
+     EMBEDDING_BACKEND = "gemini"
+     ENABLE_LOCAL_OCR = "false"
+     ENABLE_RERANKER = "true"
+     ```
+     *(When `sentence-transformers` is absent on cloud, retrieval and reranking automatically use the zero-PyTorch Urdu-normalized BM25 + RRF + lightweight multilingual lexical reranker over the pre-indexed `data/chroma_db/`.)*
+5. Click **Deploy**.
 
 ---
 

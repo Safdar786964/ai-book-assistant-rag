@@ -28,10 +28,19 @@ class MissingAPIKeyError(RuntimeError):
         )
 
 
+class LocalEmbeddingsUnavailableError(RuntimeError):
+    """Raised in cloud mode when `sentence-transformers` / `torch` is not installed."""
+
+
 @lru_cache(maxsize=1)
 def _load_sentence_transformer(model_name: str):
     config.apply_cpu_resource_limits(apply_torch=True)
-    from sentence_transformers import SentenceTransformer
+    try:
+        from sentence_transformers import SentenceTransformer
+    except ImportError as exc:
+        raise LocalEmbeddingsUnavailableError(
+            "Local SentenceTransformer embeddings are not installed in this lightweight cloud environment."
+        ) from exc
 
     return SentenceTransformer(model_name, device="cpu")
 

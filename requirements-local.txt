@@ -1,0 +1,8 @@
+# Full Local Development Requirements (Laptop CPU: local embeddings, reranking, OCR, RAGAS, tests)
+-r requirements.txt
+
+sentence-transformers>=3.0.0
+pytesseract>=0.3.10
+easyocr>=1.7.0
+ragas>=0.2.0
+pytest>=8.0.0

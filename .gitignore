@@ -1,7 +1,7 @@
 .env
+.streamlit/secrets.toml
 books/*.pdf
 data/articles/
-data/chroma_db/
 data/conversations.db
 data/ocr_cache/
 __pycache__/

@@ -213,7 +213,7 @@ def ocr_pdf_pages(
     if not missing_pages:
         return results, "Loaded from OCR cache"
 
-    if max_pages is not None:
+    if max_pages is not None and max_pages >= 0:
         missing_pages = missing_pages[:max_pages]
 
     caps = detect_ocr_capabilities()

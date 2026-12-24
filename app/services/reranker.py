@@ -13,6 +13,7 @@ from typing import Callable
 
 from app import config
 from app.services.retriever import RetrievedPassage
+from app.services.urdu_text import normalize_urdu_for_search
 
 ScorerFn = Callable[[list[tuple[str, str]]], list[float]]
 
@@ -43,6 +44,45 @@ def _sigmoid(value: float) -> float:
     return z / (1.0 + z)
 
 
+def _lightweight_multilingual_rerank(
+    query: str,
+    passages: list[RetrievedPassage],
+    top_k: int,
+) -> RerankResult:
+    """Zero-PyTorch fallback reranker using normalized Urdu/English lexical & phrase overlap."""
+    q_norm = normalize_urdu_for_search(query)
+    q_tokens = {t for t in q_norm.split() if len(t) > 1}
+
+    rescored: list[RetrievedPassage] = []
+    for p in passages:
+        doc_norm = normalize_urdu_for_search(p.content)
+        doc_tokens = set(doc_norm.split())
+        overlap = len(q_tokens & doc_tokens) / max(1, len(q_tokens)) if q_tokens else 0.0
+        phrase_bonus = 0.25 if (len(q_norm) >= 6 and q_norm in doc_norm) else 0.0
+        blended = min(1.0, round(0.55 * float(p.score) + 0.45 * min(1.0, overlap + phrase_bonus), 4))
+        meta = dict(p.metadata)
+        meta["rerank_score"] = blended
+        rescored.append(
+            RetrievedPassage(
+                book_name=p.book_name,
+                file_name=p.file_name,
+                page_number=p.page_number,
+                source=p.source,
+                chunk_id=p.chunk_id,
+                content=p.content,
+                score=blended,
+                metadata=meta,
+            )
+        )
+    rescored.sort(key=lambda item: item.score, reverse=True)
+    return RerankResult(
+        passages=rescored[:top_k],
+        model_name="lightweight-multilingual-lexical",
+        applied=True,
+        note="Reranked via lightweight multilingual lexical scorer (zero-PyTorch cloud fallback)",
+    )
+
+
 def rerank_passages(
     query: str,
     passages: list[RetrievedPassage],
@@ -51,7 +91,7 @@ def rerank_passages(
     enabled: bool = True,
     scorer: ScorerFn | None = None,
 ) -> RerankResult:
-    """Re-rank retrieved passages locally using a Sentence Transformers CrossEncoder."""
+    """Re-rank retrieved passages locally using CrossEncoder (or lightweight cloud fallback)."""
     limit = top_k or config.DEFAULT_TOP_K
     target_model = model_name or config.RERANKER_MODEL
 
@@ -65,6 +105,9 @@ def rerank_passages(
             applied=False,
             note="Reranker disabled",
         )
+
+    if scorer is None and not config.local_embeddings_available():
+        return _lightweight_multilingual_rerank(query, passages, limit)
 
     pairs = [(query, p.content) for p in passages]
     try:
@@ -80,6 +123,8 @@ def rerank_passages(
                     show_progress_bar=False,
                 )
             ]
+    except ImportError:
+        return _lightweight_multilingual_rerank(query, passages, limit)
     except Exception as exc:
         return RerankResult(
             passages=passages[:limit],
