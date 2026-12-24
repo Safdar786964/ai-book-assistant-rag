@@ -28,7 +28,29 @@ def _load_env_without_placeholder() -> None:
         os.environ.setdefault(key, val)
 
 
+def _sync_streamlit_secrets_to_env() -> None:
+    """Propagate top-level Streamlit Cloud secrets into `os.environ` at startup."""
+    try:
+        from streamlit.runtime import exists as st_runtime_exists
+
+        if not st_runtime_exists():
+            return
+        import streamlit as st
+
+        for key, val in st.secrets.items():
+            if not isinstance(val, (str, int, float, bool)):
+                continue
+            cleaned = str(val).strip()
+            if key in ("GOOGLE_API_KEY", "GEMINI_API_KEY") and cleaned == API_KEY_PLACEHOLDER:
+                continue
+            if cleaned:
+                os.environ.setdefault(str(key), cleaned)
+    except Exception:
+        pass
+
+
 _load_env_without_placeholder()
+_sync_streamlit_secrets_to_env()
 
 
 def _resolve_dir(env_name: str, default_relative: str) -> Path:
