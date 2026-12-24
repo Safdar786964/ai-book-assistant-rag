@@ -189,11 +189,26 @@ class AppSettings:
     chat_model: str = GEMINI_CHAT_MODEL
 
 
+def _read_streamlit_secret(var_name: str) -> str:
+    """Safely read a secret when running inside a live Streamlit runtime."""
+    try:
+        from streamlit.runtime import exists as st_runtime_exists
+
+        if not st_runtime_exists():
+            return ""
+        import streamlit as st
+
+        val = st.secrets.get(var_name, "")
+        return str(val).strip() if val else ""
+    except Exception:
+        return ""
+
+
 def get_google_api_key() -> str:
     """Return the configured Gemini API key, or empty string if missing/placeholder.
 
     Checks process environment variables first (respecting test overrides), then
-    reads `.env` dynamically so editing `.env` works without restarting Streamlit.
+    reads `.env` dynamically, and finally checks `st.secrets` for Streamlit Cloud.
     """
     for var_name in ("GOOGLE_API_KEY", "GEMINI_API_KEY"):
         if var_name in os.environ:
@@ -209,6 +224,11 @@ def get_google_api_key() -> str:
             file_val = (values.get(var_name) or "").strip()
             if file_val and file_val != API_KEY_PLACEHOLDER:
                 return file_val
+
+    for var_name in ("GOOGLE_API_KEY", "GEMINI_API_KEY"):
+        sec_val = _read_streamlit_secret(var_name)
+        if sec_val and sec_val != API_KEY_PLACEHOLDER:
+            return sec_val
     return ""
 
 
